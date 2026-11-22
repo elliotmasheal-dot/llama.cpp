@@ -1,6 +1,6 @@
 # Speculative Decoding
 
-llama.cpp supports speculative decoding, a technique that can significantly accelerate token generation by predicting multiple tokens ahead of the main model.
+VulkanLlama supports speculative decoding, a technique that can significantly accelerate token generation by predicting multiple tokens ahead of the main model.
 
 [Speculative decoding](https://en.wikipedia.org/wiki/Transformer_(deep_learning)#Speculative_decoding) leverages the fact that computing n tokens in a batch (as in prompt processing) is more efficient than computing n sequentially (as in response generation). By generating draft tokens quickly and then verifying them with the target model in a single batch, this approach can achieve substantial speedups when the draft predictions are frequently correct.
 
@@ -8,10 +8,23 @@ llama.cpp supports speculative decoding, a technique that can significantly acce
 
 The `llama-server` application supports several implementations of speculative decoding. An implementation with draft model can be mixed with an implementation without draft model.
 
+> [!NOTE]
+> In VulkanLlama, the model-based draft types below (EAGLE-3, DFlash, DFlash2, DSpark, LiliCorr) require draft model architectures that were removed together with dense model support. The MTP and n-gram types remain available.
+
 ### Draft Model (`draft`)
 
 A much smaller model (called the _draft model_) generates drafts.
 A draft model is the most used approach in speculative decoding.
+
+### MTP (`draft-mtp`)
+
+MTP uses the Multi Token Prediction heads embedded in the target model. No
+draft model file is needed: the server creates a small MTP context from the
+target model, which must ship its MTP / nextn layers in the GGUF.
+
+```bash
+llama-server -m moe-model.gguf --spec-type draft-mtp
+```
 
 ### EAGLE-3 (`draft-eagle3`)
 

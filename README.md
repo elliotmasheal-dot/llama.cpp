@@ -1,103 +1,147 @@
-# llama.cpp
+# VulkanLlama
 
-![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)
+VulkanLlama is a universal MoE inference runtime for devices with small VRAM.
 
-<div align="center">
+Project goal: a universal MoE runtime for small-VRAM devices; without adding hardware, use algorithmic optimization to approach the hardware limit.
 
-<b>LLM inference in C/C++</b>
+> 小显存设备的通用MoE运行时，在不增加硬件的基础上通过算法优化性能追硬件上限
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v1)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+The runtime keeps two compute backends only: Vulkan for GPU acceleration and CPU
+as the portable fallback. Only MoE (mixture-of-experts) model architectures are
+supported.
 
-[v1.0.0](https://huggingface.co/blog/ggml-org/llama-cpp-v1) / [ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+The approach is memory-efficient MoE inference plus algorithmic optimization:
+expert placement and caching, CPU/GPU split execution, memory-mapped and
+quantized weights, quantized KV cache, and techniques such as speculative
+decoding. The aim is to raise throughput and fit larger contexts on the same
+hardware, not to require more or faster hardware.
 
-</div>
+## Backends
 
-## Description
+| Backend | Status | Notes |
+|---------|--------|-------|
+| Vulkan | supported | GPU backend, built with `-DGGML_VULKAN=ON` |
+| CPU | supported | always built |
 
-The main goal of `llama.cpp` is to enable LLM (and MLLM) inference with minimal setup and state-of-the-art performance on a wide range of hardware - locally and in the cloud.
+Other GPU and accelerator backends are not part of this project.
 
-The `llama.cpp` project is built on top of the [ggml](https://github.com/ggml-org/ggml) library.
+## Model support
 
-## Quick start
+Only MoE (mixture-of-experts) architectures are supported, loaded from GGUF
+files. Dense and non-MoE architectures were intentionally removed from the
+runtime.
 
-A few options to get `llama.cpp` installed on your machine:
+MoE models with vision support keep it: the vision encoder ships as a separate
+mmproj GGUF and is loaded by the `mtmd` runtime, so text-only use pays no extra
+memory. See [docs/multimodal.md](docs/multimodal.md).
+
+See [docs/models.md](docs/models.md) for obtaining and quantizing models, and
+[docs/development/HOWTO-add-model.md](docs/development/HOWTO-add-model.md) for
+adding a new MoE architecture.
+
+## Build
+
+Requirements: CMake 3.14 or newer, a C++17 compiler, and - for the Vulkan
+backend - the Vulkan SDK, a Vulkan driver, and `glslc`.
+
+CPU only:
 
 ```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+cmake -B build
+cmake --build build --config Release
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
+Vulkan + CPU:
 
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+```bash
+cmake -B build -DGGML_VULKAN=ON
+cmake --build build --config Release
 ```
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Llama Chat, the built-in chat app, against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Llama Chat, the built-in chat app, against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+See [docs/build.md](docs/build.md) for platform-specific setup and build
+options.
+
+## Usage
+
+`llama-cli` runs a chat session with a local GGUF MoE model:
+
+```bash
+./build/bin/llama-cli -m /path/to/moe-model.gguf -p "Hello"
+```
+
+Add `-ngl 99` to offload as many layers as fit in device memory:
+
+```bash
+./build/bin/llama-cli -m /path/to/moe-model.gguf -ngl 99 -p "Hello"
+```
+
+`llama-server` exposes an OpenAI-compatible HTTP API:
+
+```bash
+./build/bin/llama-server -m /path/to/moe-model.gguf --host 127.0.0.1 --port 8080
+```
+
+On small-VRAM devices, keep the experts in host memory with `-cmoe` and cache
+the hot experts on the device with `--moe-cache-mib`; see
+[docs/moe-cache.md](docs/moe-cache.md). A large context can be kept affordable
+with a quantized KV cache (`-ctk` and `-ctv`).
+
+MoE models with vision support load their projector with `--mmproj`:
+
+```bash
+./build/bin/llama-mtmd-cli -m /path/to/moe-model.gguf --mmproj /path/to/mmproj.gguf --image photo.jpg -p "Describe this image." --jinja
+```
+
+See [docs/multimodal.md](docs/multimodal.md).
+
+Models can be downloaded from Hugging Face with `-hf` or loaded from a local
+file; see [docs/models.md](docs/models.md).
+
+## Decoding
+
+Decoding acceleration is part of the runtime, not an optional extra:
+
+- MTP: models that carry MTP / nextn layers use `--spec-type draft-mtp`. The
+  server builds a small MTP context from the target model, so no separate draft
+  file is needed.
+- Greedy n-gram acceleration: `llama-lookup` and `llama-lookahead` accelerate
+  repetitive greedy output with token-level lookups, and the `ngram-*` spec
+  types are available in `llama-server`.
+- Speculative decoding with a draft model stays available through the same
+  `-md` / `--spec-type` interface; see
+  [docs/speculative.md](docs/speculative.md).
+
+Plain greedy sampling (`--temp 0`) needs no flag and is unaffected.
 
 ## Documentation
 
-#### Tools
+- [Project goal, scope, and design principles](docs/GOAL.md)
+- [Build guide (CPU + Vulkan)](docs/build.md)
+- [Obtaining and quantizing models](docs/models.md)
+- [MoE cache for small-VRAM devices](docs/moe-cache.md)
+- [Baseline performance (Qwen3.6 35B A3B)](docs/baseline.md)
+- [Multimodal vision](docs/multimodal.md)
+- [Speculative decoding](docs/speculative.md)
+- [INI presets](docs/preset.md)
+- [Function calling](docs/function-calling.md)
+- [Auto-parser](docs/autoparser.md)
+- [LLGuidance constrained decoding](docs/llguidance.md)
+- [Shell completions](docs/completions.md)
+- [GGML operation support per backend](docs/ops.md)
+- [PEG parser for model output](docs/development/parsing.md)
+- [Adding a model architecture](docs/development/HOWTO-add-model.md)
+- [Debugging tests](docs/development/debugging-tests.md)
 
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [Text-to-speech (TTS) models](docs/multimodal/tts.md)
+Tool documentation:
+
+- [llama-cli](tools/cli/README.md)
+- [llama-server](tools/server/README.md)
+- [quantize](tools/quantize/README.md)
 - [GBNF grammars](grammars/README.md)
 
-#### Development
+## License
 
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
+MIT. VulkanLlama is derived from [llama.cpp](https://github.com/ggml-org/llama.cpp),
+Copyright (c) 2023-2026 The ggml authors. See [LICENSE](LICENSE).
 
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Upstream project: [llama.cpp](https://github.com/ggml-org/llama.cpp).

@@ -1,0 +1,178 @@
+{
+  "llama_bench": {
+    "cpu-t8": {
+      "exit": 0,
+      "seconds": 69.3,
+      "pp512": {
+        "t_s": 147.020581,
+        "stddev": 14.168469
+      },
+      "tg128": {
+        "t_s": 8.497002,
+        "stddev": 0.211383
+      }
+    },
+    "cpu-t16": {
+      "exit": 0,
+      "seconds": 138.1,
+      "pp512": {
+        "t_s": 102.575357,
+        "stddev": 3.735997
+      },
+      "tg128": {
+        "t_s": 3.687081,
+        "stddev": 0.661347
+      }
+    },
+    "igpu-full": {
+      "exit": 0,
+      "seconds": 79.3,
+      "pp512": {
+        "t_s": 189.656941,
+        "stddev": 10.919864
+      },
+      "tg128": {
+        "t_s": 10.819971,
+        "stddev": 0.28041
+      }
+    },
+    "dgpu-16": {
+      "exit": 0,
+      "seconds": 77.4,
+      "pp512": {
+        "t_s": 147.664339,
+        "stddev": 0.202784
+      },
+      "tg128": {
+        "t_s": 8.945042,
+        "stddev": 0.856626
+      }
+    },
+    "dgpu-moe-cpu": {
+      "exit": 0,
+      "seconds": 48.9,
+      "pp512": {
+        "t_s": 167.52921,
+        "stddev": 16.485843
+      },
+      "tg128": {
+        "t_s": 15.319273,
+        "stddev": 0.258848
+      }
+    }
+  },
+  "cache": {
+    "cache-off": {
+      "gen_t_s": 14.25,
+      "prompt_t_s": 136.85000000000002,
+      "exit": 0,
+      "seconds": 72.6
+    },
+    "cache-2048": {
+      "gen_t_s": 11.850000000000001,
+      "prompt_t_s": 133.9,
+      "exit": 0,
+      "seconds": 75.19999999999999
+    },
+    "cache-4096": {
+      "gen_t_s": 14.65,
+      "prompt_t_s": 137.14999999999998,
+      "exit": 0,
+      "seconds": 75.30000000000001
+    },
+    "cache-4096-share0.5": {
+      "gen_t_s": 14.55,
+      "prompt_t_s": 134.45,
+      "exit": 0,
+      "seconds": 74.0
+    }
+  },
+  "mtp": {
+    "mtp-nocache": {
+      "gen_t_s": 19.2,
+      "prompt_t_s": 124.55,
+      "exit": 0,
+      "seconds": 68.80000000000001,
+      "accept": {
+        "rate": 0.725,
+        "accepted": 87,
+        "generated": 120,
+        "mean_len": 3.17
+      }
+    },
+    "mtp-cache4096": {
+      "gen_t_s": 17.85,
+      "prompt_t_s": 128.5,
+      "exit": 0,
+      "seconds": 73.8,
+      "accept": {
+        "rate": 0.74359,
+        "accepted": 87,
+        "generated": 117,
+        "mean_len": 3.23
+      }
+    },
+    "mtp-nocache-nmax2": {
+      "gen_t_s": 17.6,
+      "prompt_t_s": 125.3,
+      "exit": 0,
+      "seconds": 70.19999999999999,
+      "accept": {
+        "rate": 0.70476,
+        "accepted": 74,
+        "generated": 105,
+        "mean_len": 2.4
+      }
+    },
+    "mtp-nocache-nmax4": {
+      "gen_t_s": 17.25,
+      "prompt_t_s": 127.15,
+      "exit": 0,
+      "seconds": 70.1,
+      "accept": {
+        "rate": 0.57895,
+        "accepted": 88,
+        "generated": 152,
+        "mean_len": 3.32
+      }
+    }
+  },
+  "ppl": {
+    "ppl-gpu-split": {
+      "exit": 0,
+      "seconds": 60.9,
+      "ppl": 6.8903,
+      "ppl_stddev": 0.31658
+    },
+    "ppl-gpu-split-cache": {
+      "exit": 0,
+      "seconds": 63.1,
+      "ppl": 6.8903,
+      "ppl_stddev": 0.31658
+    },
+    "ppl-cpu": {
+      "exit": 0,
+      "seconds": 69.8,
+      "ppl": 6.8903,
+      "ppl_stddev": 0.31658
+    }
+  },
+  "meta": {
+    "created": "2026-11-22T08:11:41+00:00",
+    "model": "F:\\LLM\\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf",
+    "model_sha256": "df27a780435b7b45c2597536112ea3cb091f8544c3d0c3318d9f4258b31f7adf",
+    "corpus": "E:\\VulkanLlama\\scripts\\bench\\ppl-corpus.txt",
+    "corpus_sha256": "c8181c34a38dc364dae849feb6550279ed40d1922a9a2659de58f234a987ce25",
+    "git": {
+      "commit": "225a5345bbb0e0c70859af5441ba922beb666fcf",
+      "dirty": true
+    },
+    "args": [
+      "--update-baseline"
+    ],
+    "build": {
+      "info": "built with Clang 23.1.6 for Windows AMD64"
+    },
+    "ppl_chunks": 12
+  }
+}

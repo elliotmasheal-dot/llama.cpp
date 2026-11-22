@@ -709,7 +709,7 @@ static llama_model * mtmd_owned_llama_load(const char * fname, ggml_backend_dev_
 
 // yue2: the NAR layers are a qwen3 text model
 static llama_model * mtmd_yue2_nar_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams) {
-    const llm_arch arch = LLM_ARCH_QWEN3;
+    const llm_arch arch = LLM_ARCH_UNKNOWN;
     gguf_context_ptr gdst(gguf_init_empty());
     auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
     gguf_set_val_str(gdst.get(), key(LLM_KV_GENERAL_ARCHITECTURE).c_str(), llama_arch_name(arch));
@@ -735,7 +735,7 @@ static llama_model * mtmd_yue2_nar_load(const char * fname, ggml_backend_dev_t d
 
 // tiny-voca: the prosody and acoustic stacks, same arch as the text model
 static llama_model * mtmd_tiny_voca_stack_load(const char * fname, ggml_backend_dev_t device, const mtmd_hparams & hparams, const char * prefix, int n_layer) {
-    const llm_arch arch = LLM_ARCH_TINY_VOCA;
+    const llm_arch arch = LLM_ARCH_UNKNOWN;
     gguf_context_ptr gdst(gguf_init_empty());
     auto key = [&](llm_kv kv) { return llama_arch_kv_name(arch, kv); };
     gguf_set_val_str(gdst.get(), key(LLM_KV_GENERAL_ARCHITECTURE).c_str(), llama_arch_name(arch));

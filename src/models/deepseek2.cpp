@@ -405,7 +405,7 @@ llama_model_deepseek2::graph_mtp::graph_mtp(const llm_graph_params & params) :
 llama_model_deepseek2::graph::graph(const llm_graph_params & params) :
     llm_graph_context(params) {
     // lite variants include DeepSeek-V2-Lite, GigaChat3-10B-A1.8B
-    bool is_ocr = model.arch == LLM_ARCH_DEEPSEEK2OCR;
+    bool is_ocr = model.arch == LLM_ARCH_UNKNOWN;
 
     const bool is_mla = hparams.is_mla();
 

@@ -227,7 +227,7 @@ llama_context::llama_context(
     cparams.ctx_other = nullptr;
 
     // TODO: more generic
-    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+    if (model.arch == LLM_ARCH_UNKNOWN) {
         if (params.ctx_other == nullptr) {
             // TODO: change from runtime_error to llama_exception to avoid printing error message
             throw std::runtime_error("Gemma4Assistant requires ctx_other to be set (this warning is normal during memory fitting)");
@@ -236,13 +236,13 @@ llama_context::llama_context(
         cparams.ctx_other = params.ctx_other;
     }
 
-    if (model.arch == LLM_ARCH_EAGLE3 || model.arch == LLM_ARCH_DFLASH) {
+    if (model.arch == LLM_ARCH_UNKNOWN || model.arch == LLM_ARCH_UNKNOWN) {
         if (model.tok_embd == nullptr || model.output == nullptr) {
             if (params.ctx_other == nullptr) {
                 throw std::runtime_error(model.arch_name() + " requires ctx_other to be set (this warning is normal during memory fitting)");
             }
             cparams.ctx_other = params.ctx_other;
-        } else if (model.arch == LLM_ARCH_DFLASH) {
+        } else if (model.arch == LLM_ARCH_UNKNOWN) {
             // used to read the target's layer input device buffer
             cparams.ctx_other = params.ctx_other;
         }
@@ -318,7 +318,7 @@ llama_context::llama_context(
 
     // the KV cache is shared with ctx_other, so follow its flash attention setting instead of resolving it here:
     // the probe disables it when the layers and the shared KV are on different devices, which breaks a quantized V cache
-    if (model.arch == LLM_ARCH_GEMMA4_ASSISTANT) {
+    if (model.arch == LLM_ARCH_UNKNOWN) {
         const bool flash_attn_other = cparams.ctx_other->get_cparams().flash_attn;
         if (!cparams.auto_fa && cparams.flash_attn != flash_attn_other) {
             LLAMA_LOG_WARN("%s: flash_attn = %d does not match the context the KV cache is shared with, using %d\n",
@@ -1455,7 +1455,7 @@ void llama_context::set_embeddings_layer_inp_dev(bool value) {
 
 bool llama_context::supports_embd_row() const {
     // the DFlash/DSpark decoder graphs read the device buffer
-    if (model.arch != LLM_ARCH_DFLASH) {
+    if (model.arch != LLM_ARCH_UNKNOWN) {
         return false;
     }
 
@@ -2055,7 +2055,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
     }
 
     // TODO: hacky solution
-    if (model.arch == LLM_ARCH_T5 && t_embd) {
+    if (model.arch == LLM_ARCH_UNKNOWN && t_embd) {
         //cross.t_embd = t_embd;
 
         synchronize();
@@ -2628,7 +2628,7 @@ uint32_t llama_context::output_reserve(int32_t n_outputs) {
     bool has_embd_nextn = cparams.embeddings_nextn;
 
     // TODO: hacky enc-dec support
-    if (model.arch == LLM_ARCH_T5) {
+    if (model.arch == LLM_ARCH_UNKNOWN) {
         has_logits = true;
         has_embd   = true;
     }
@@ -4482,7 +4482,7 @@ llama_context * llama_init_from_model(
             model->arch == LLM_ARCH_HY_V4 ||
             model->arch == LLM_ARCH_MINIMAX_M3 ||
             model->arch == LLM_ARCH_QWEN4EXP ||
-            model->arch == LLM_ARCH_DFLASH)) {
+            model->arch == LLM_ARCH_UNKNOWN)) {
         LLAMA_LOG_ERROR("%s: FP8 cache is not supported for architecture '%s'\n", __func__, llm_arch_name(model->arch));
         return nullptr;
     }
