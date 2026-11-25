@@ -125,9 +125,9 @@ build/bin/llama-bench.exe -m <model> -p 2048 -n 0 -r 1 -b 2048 -ub 2048 \
 
 ## 7. 下一步
 
-1. **TG（去 50）**：现状 39-40（短prompt口径，R6）。轮内预算 ~88 ms：CPU matmul 33 + 握手 23 + head 3.6 + draft host 5.6 + GPU 6 + 杂项。可行阶梯：
-   a. **CPU batch-dot 内核**（算子级，最大单项）：vec_dot 逐 (行,token) 对反量化 → cne1 批化（寄存器内一次反量化点多 token，顺带省重复专家的二次反量化），Q4_K/Q5_K 手调 AVX2 有 1.3-1.5× 空间 → −8~12 ms。必须 bit-exact/双门验证。
-   b. **draft host 侧 2.8 ms/pass**（异步）：ctx_dft 独立 scheduler 的跨 context 往返（提交/图切换）；把 MTP draft 并进主图调度是根治，手术大。
+1. **TG（去 50）**：现状 37.5（Q4_K_XL 口径，短prompt；Q4H 变体 39-40 已搁置）。轮内预算 ~93 ms：CPU matmul ~33 + 握手 ~23 + head ~7.5 + draft ~11.8 + GPU ~6 + 杂项。可行阶梯：
+   a. **CPU batch-dot 内核**（算子级，最大单项，微基准已定量）：`llama-bench-mmid`（R6 新增）实测 batch=1 48.4 / batch=2 28.6 / **batch=4 13.8 GB/s** —— 速率随 token 数崩塌，根因是 vec_dot 逐 (行,token) 对重复反量化（纯计算受限，带宽可达 48+）。目标：cne1>1 时一次反量化点多 token，0.342 → ~0.12-0.15 ms/调用（**2.6-2.8×，CPU 33 → ~13 ms，TG +7-10**）。必须 bit-exact/双门验证。注意 stock 的 int8 maddubs 路径对 cne1=1 已近优，批化只在 cne1≥2 赚 —— 但 decode 的 32 个 (token,expert) 选择落在 ~28 个不同专家上，cne1≥2 的对子只有 ~14%，**正确做法是按"同一专家的 token 组"批化**（重复专家才走批路径），加上寄存器级 dot。
+   b. **draft host 侧 ~2.8 ms/pass**：实测 vk graph_compute 录制与 GPU 执行重叠（WDDM 驱动锁争用），减少提交实测中性已回退；根治要并进主图调度，手术大。
    c. **握手削减**：attn_post_norm 的 ~350 µs WDDM submit+fence 可试 host-visible 直写（免 staging memcpy）与 GPU 侧 router 合并输出；物理下限 ~200 µs/层。
 2. **PP 已到设计上限**：探针（跳过 WAR 等待）678 vs 实测 674 → 上传/同步已不是瓶颈，PP 700+ 只能从 compute 拿。当前有效算力 ~5.0 TFLOPS（峰值 69%），热点是 `MUL_MAT_ID` 的 MMQ 路径（`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1，比普通 MUL_MAT 的 4 差一档）。可行方向：为 RDNA2/32 KB shmem 调 `m/l_warptile_mmqid_int`、或做 MUL_MAT_ID 专用 tile —— 每个变体都必须过 PPL。
 3. **两卡专家并行**（算法级，唯一能超线性提升 PP 的路）：每层 MoE 的 256 专家按行分给 dGPU/iGPU 并行算再求和；iGPU 是 UMA，专家权重可直接读 RAM（零上传）。需要图/scheduler 层支持 MUL_MAT_ID 行切分，风险高；对 TG 的旧失败（tg 10.1）是三设备握手延迟，若做需按"层块"划分而非逐层。
