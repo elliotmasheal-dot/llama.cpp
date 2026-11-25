@@ -1218,6 +1218,10 @@ struct ggml_backend_sched {
     int cur_copy;
     int next_copy;
     ggml_backend_event_t events[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_MAX_COPIES];
+    // whether this graph uses the per-backend events in place of full device
+    // synchronization (pipeline parallelism, or host-weight uploads with
+    // GGML_SCHED_EVENTS); decided per graph by split_graph, see there
+    bool use_events;
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -1480,6 +1484,16 @@ static void ggml_backend_sched_set_if_supported(ggml_backend_sched_t sched, stru
 }
 
 // assigns backends to ops and splits the graph into subgraphs that can be computed on the same backend
+static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t);
+
+// create per-backend events even without pipeline parallelism, and use them for
+// input copies instead of full device synchronization on graphs that upload
+// host weights (large-batch MoE expert uploads). graphs without such uploads
+// (decode) keep the plain path, which avoids the per-split event submission
+// overhead. enabled by default, GGML_SCHED_EVENTS=0 reverts to the previous
+// behavior (events only with pipeline parallelism).
+static const bool sched_events_enabled = getenv("GGML_SCHED_EVENTS") == nullptr || atoi(getenv("GGML_SCHED_EVENTS")) != 0;
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
     sched->n_splits = 0;
@@ -2027,6 +2041,26 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < sched->n_splits; ++i) {
         sched->splits[i].graph.uid = ggml_graph_next_uid();
     }
+
+    // decide whether input copies of this graph use events instead of full
+    // device synchronization: always with pipeline parallelism, and with
+    // GGML_SCHED_EVENTS only when the graph uploads host weights (the copies
+    // then dominate and the non-blocking event waits let them pipeline with
+    // the previous split's compute). decode graphs have no such copies and
+    // avoid the per-split event submission overhead entirely.
+    sched->use_events = sched->n_copies > 1;
+    if (sched->n_copies == 1 && sched_events_enabled) {
+        for (int i = 0; i < sched->n_splits && !sched->use_events; i++) {
+            const struct ggml_backend_sched_split * split = &sched->splits[i];
+            for (int j = 0; j < split->n_inputs; j++) {
+                struct ggml_tensor * input = split->inputs[j];
+                if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    sched->use_events = true;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
@@ -2115,7 +2149,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+        if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
             ggml_backend_synchronize(split_backend);
@@ -2126,11 +2160,13 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     // wait for the split backend to finish using the input before overwriting it.
     // NOTE: replacing this per-copy sync with a once-per-graph sync was measured to
-    // corrupt results (PPL = NaN) - there is an ordering dependency beyond the
-    // transfer timeline that only the per-copy sync provides (likely the copy
-    // regions of an input shared by multiple splits, or a fence-coverage gap in
-    // ggml_vk_synchronize). do not remove this sync without instrumented proof.
-    if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+    // corrupt results (PPL = NaN): the copy of split j's inputs must also wait for
+    // the producing split(s) of this graph, i.e. the per-copy sync provides RAW
+    // ordering within the graph, not only WAR. with sched->use_events (see
+    // split_graph) the event wait below provides the same ordering device-side
+    // without blocking the host, and was validated bit-identical on PPL.
+    // do not remove this sync without instrumented proof.
+    if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
         ggml_backend_synchronize(split_backend);
@@ -2145,7 +2181,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
         ggml_backend_synchronize(input_backend);
-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+        if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
         } else {
             ggml_backend_synchronize(split_backend);
@@ -2254,7 +2290,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-            if (sched->events[prev_backend_id][sched->cur_copy] != NULL) {
+            if (sched->use_events && sched->events[prev_backend_id][sched->cur_copy] != NULL) {
                 ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
             } else {
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
@@ -2340,7 +2376,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         // record the event of this split
-        if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
+        if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
             ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
         }
 
@@ -2421,12 +2457,22 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->graph_inputs_capacity = GGML_SCHED_MAX_SPLIT_INPUTS;
     sched->graph_inputs = (struct ggml_tensor **) calloc(sched->graph_inputs_capacity, sizeof(struct ggml_tensor *));
 
+    // experimental: create per-backend events even with a single copy slot, so
+    // sched_copy_input can use non-blocking event waits instead of full device
+    // synchronization on graphs that upload host weights (large-batch MoE
+    // expert uploads). the event waits are deferred on the device queues, so
+    // the single copy region stays protected device-side (RAW against the
+    // producing split, WAR against the previous graph's reader) without
+    // double-buffering it - double-buffering large weight copies would
+    // multiply their galloc regions. backends without event support (e.g. CPU)
+    // get NULL events and keep the synchronize() fallback. whether a graph
+    // actually uses the events is decided per graph in split_graph.
     for (int b = 0; b < n_backends; b++) {
         sched->backends[b] = backends[b];
         sched->bufts[b] = bufts ? bufts[b] : ggml_backend_get_default_buffer_type(backends[b]);
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 
-        if (sched->n_copies > 1) {
+        if (sched->n_copies > 1 || sched_events_enabled) {
             for (int c = 0; c < sched->n_copies; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }

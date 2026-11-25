@@ -254,8 +254,30 @@ python scripts/bench/bench_moe.py --quick --only bench,mtp
 
 ### 7.4 下一步（按预期收益排序）
 
-1. **事件化的按输入拷贝同步**：为 host-weight 拷贝启用 sched 的 events/double-buffer 机制（现被 `pipeline_parallel` 开关联动），按输入记录"上次读取的 split"用事件等待替代全设备同步——绕开 §7.3 的 WAR 与全同步的矛盾，是通往 pp 700+ 的正确路径。p512 小 prompt 的并发干扰需同场排查。
-2. TG 侧：CPU 专家 matmul 带宽（46 → 65 GB/s，kernel/预取），仍是 TG 最大单项（~53 ms/轮）。
-3. 混合量化（CPU 层 IQ3 / GPU 层 Q4）：PP 上传字节 -25% 且 TG RAM 读字节 -25%；需原始权重或接受双重量化 + PPL 门判定。
-4. 功耗测量手段（LibreHardwareMonitor 或 CPU 占用代理）——四维目标之一，尚无数据。
+1. ~~**事件化的按输入拷贝同步**~~ —— **已完成，见 §7.5**（pp2048 447.6 → 537–541）。
+2. **大拷贝区双缓冲**：目前专家拷贝区在 galloc 里被逐层复用，DMA(层 j) 的 WAR 事件等待必须等 compute(层 j-1) 读完同一区域 → 逐层串行。为大的 host-weight 拷贝做 2 槽轮转（n_copies 语义但只作用于大拷贝，约 +375–750 MiB 显存），让 DMA(j) 与 compute(j-1) 真重叠，预估 pp 700+；需重算 -ncmoe 显存账。
+3. TG 侧：CPU 专家 matmul 带宽（46 → 65 GB/s，kernel/预取），仍是 TG 最大单项（~53 ms/轮）。
+4. 混合量化（CPU 层 IQ3 / GPU 层 Q4）：PP 上传字节 -25% 且 TG RAM 读字节 -25%；需原始权重或接受双重量化 + PPL 门判定。
+5. 功耗测量手段（LibreHardwareMonitor 或 CPU 占用代理）——四维目标之一，尚无数据。
+
+### 7.5 事件化拷贝同步（2026-11-25 第四轮，已完成）
+
+**根因修正**：§7.3 里"每拷贝同步不能删"的顺序依赖最可能不是 WAR 而是 **RAW**——split j 的输入拷贝必须等生产者 split j-1（或上一 graph）算完；改成"每 graph 一次同步"恰好破坏了 graph 内的 RAW，故 PPL NaN。事件等待（timeline 信号插入设备队列、host 不阻塞）同时覆盖 RAW 与 WAR，且不需要双缓冲拷贝区，是删全设备同步的安全替代。
+
+**实现**（`ggml-backend.cpp`，默认开启，`GGML_SCHED_EVENTS=0` 回退）：
+- `ggml_backend_sched_new` 为所有后端创建 events，但 `n_copies` 保持 1——不给 375 MiB 级专家拷贝开 4 份 galloc 区域（`parallel=true` 会那样做，显存不够）。CPU 后端无 event 支持，events 为 NULL，自然保持旧路径。
+- `split_graph` 末尾按图内容判定 `use_events`：图中存在 host-weight 且需拷贝的输入（即专家上传图，PP 的特征）才启用。decode 图没有这类拷贝，走旧路径，避免每 split 的 event record 强制提交+信号开销。
+- `copy_input` 的 4 处同步点（FLAG_INPUT / WAR 等待 / cpy fallback / 无输入 split）与 split 事件 record 全部由 `use_events` 门控；`use_events=false` 时与旧代码逐位一致。
+
+**实测**（`-ncmoe 28`，pp2048 `-b 2048 -ub 2048 -fa 1`，TG 用 MTP n_max3 `-n 96` 配对）：
+
+| 状态 | pp2048 t/s | TG (MTP) | PPL |
+|---|---:|---:|---:|
+| §7 基线（docs） | 398–422 | 30.4 | 6.8903 |
+| ring + all-used（第三轮，task b5lp6cnub） | 447.6（默认）/ 461.4（mmap+mlock） | 30.4 | 6.8903 PASS |
+| + 事件化（本轮） | **537.3 / 541.5**（两种载入模式同值） | 31.1–31.4（配对 3+3，无回归） | 6.8903 / 6.8903 / 6.8902 PASS |
+
+- **无条件开 events 会让 TG -2~3%**（30.5→29.6，配对）：每个 split 的 `event_record` 强制提交一次 compute ctx + 时间线信号。按图内容门控后 TG 无回归、PP 收益不减——这是门控存在的理由。
+- pp2048 单 pass 构成（`GGML_SCHED_TRACE`，事件开启）：copies 2882 ms / 3814 ms ≈ **76%**，submit 17 ms，sync 1.5 ms。上传并发吞吐 ~4.2 GB/s（裸 DMA 13.2 GB/s），WDDM 的 DMA/计算并发干扰仍在，但净收益为正（串行结构 447 vs 并发 537）。
+- mlock 的 461 vs 447 差异消失（两者都 537–541）：上传不再被同步串行化后，页错误/锁页对上传路径的影响被掩盖。
 
