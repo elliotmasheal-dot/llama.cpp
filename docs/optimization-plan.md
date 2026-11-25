@@ -1,16 +1,28 @@
 # VulkanLlama 优化记录（MoE / Vulkan / 小显存）
 
-> 目标：高 PP / 高 TG / 低显存 / 低功耗。质量门：PPL 6.8903 ±0.5%，`bench_moe.py --strict` 失败即 exit 1。
-> 机器：Ryzen 7 6800HS(8C/16T) + RX 6700S 8GB(Vulkan1) + 680M iGPU(Vulkan0)；模型 Qwen3.6-35B-A3B IQ4_XS（256 experts / top-8 / FFN 512 + shared / blk.40 MTP head）。
+> 目标：高 PP / 高 TG / 低显存 / 低功耗。质量门：PPL 6.8903 ±0.5%（IQ4_XS 口径；换模型文件时对文件自身基线判定），`bench_moe.py --strict` 失败即 exit 1。
+> 机器：Ryzen 7 6800HS(8C/16T) + RX 6700S 8GB(Vulkan1) + 680M iGPU(Vulkan0)；模型 Qwen3.6-35B-A3B（256 experts / top-8 / FFN 512 + shared / blk.40 MTP head）；TG 主口径文件 UD-Q4_K_XL/Q4H（21.0 GiB），小显存口径 UD-IQ4_XS（17.0 GiB）。
 > 按需跳读：**§1 最佳配置 · §2 性能模型 · §3 各轮结果 · §4 否决与教训 · §5 开关速查 · §6 复现 · §7 下一步**
 
 ## 1. 最佳配置
+
+**TG 优先（R6，Q4_K_XL/Q4H 文件，21.0 GiB）**：
+
+```
+-ngl 99 -ncmoe 30 -dev Vulkan1 -t 8 -lm none -c 4096 -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 3
+```
+TG(MTP) 短prompt **39–40 t/s**（真实prompt 29.5），pp2048 **655.8**，PPL 6.8131（Q4H head）/ 6.7566（q8_0 head），均好于基线 6.8903。`-ncmoe 29` 在 `-c 4096` 下溢出（TG 12.9）。
+
+**小显存（IQ4_XS 文件，17.0 GiB）**：
 
 ```
 -ngl 99 -ncmoe 28 -dev Vulkan1 -t 8 -lm none -c 4096 -ctk q8_0 -ctv q8_0 \
   --spec-type draft-mtp --spec-draft-n-max 3
 ```
-pp2048 **672–676 t/s**，TG(MTP) **~31 t/s**，PPL 6.8903（与基线逐位一致）。
+pp2048 **672–676 t/s**，TG(MTP) 短prompt **~31 t/s**（真实prompt 22.9），PPL 6.8903（与基线逐位一致）。
+
+TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.85）与真实prompt（故事续写 -n 256，acceptance ~0.53-0.57）差 ~30%，报告必须注明。
 
 | 场景 | 调整 | 数据（R2 时期，未随 R3–R5 重测，仅看相对趋势） |
 |---|---|---|
@@ -24,8 +36,10 @@ pp2048 **672–676 t/s**，TG(MTP) **~31 t/s**，PPL 6.8903（与基线逐位一
 
 ## 2. 性能模型（读数前先看）
 
-- 每层专家 ≈375 MiB。在 CPU 上：每步读 ~2.09 GB（40–45 ms ≈ 46–52 GB/s，**内存带宽受限**）；在显存上：224 GB/s GDDR6，单层 1.25 → 0.1 ms。`-ncmoe` 每 -1（一层上 GPU）≈ **+1.2–1.5 t/s**，显存溢出后断崖。
-- decode 每轮 84 ms（`-ncmoe28`+MTP，调度器实测）：CPU 专家 matmul 53 ms(63%)、GPU↔CPU 小张量乒乓 24 ms(29%，0.85 ms/层)、GPU 7 ms(8%)、跨后端 sync 0.01 ms。乒乓明细：`attn_post_norm` 24 KB ≈690 µs（≈等 GPU 本层算完）、`ffn_moe_topk` 2.1 KB ≈125 µs、`ffn_moe_down` 192 KB ≈40 µs。
+- 每层专家 ≈375 MiB（IQ4_XS）/ 486 MiB（Q4_K_XL）。`-ncmoe` 每 -1（一层上 GPU）≈ **+0.3–0.5 t/s**（MTP 实测 28 层 CPU→13 层 GPU 共 +7），显存溢出后断崖。
+- **decode 是内核速率受限，不是内存带宽受限（R6 修正，推翻 R1 判断）**：MUL_MAT_ID 占 CPU 时间 95%；t=1/4/8 扩展 6.75×（排除串行）、纯 CPU 隔离复现（排除 Vulkan 干扰）；IQ3_S/IQ4_XS gemv 单核仅 ~1.4 GB/s（8 核聚合 ~10 GB/s），DDR5 带宽余量 6× 用不到。Q4_K/Q5_K 内核快 ~1.8-2× → 换 Q4_K_XL 文件 TG 31 → 37.5 零代码。vec_dot 逐 (行,token) 对反量化：cne1>1 的 token 重复付费（batch 4 ≈ +50% vs batch 1，L3 缓存缓解）。
+- decode 每轮（Q4_K_XL@30+MTP，R6 实测 ~95 ms）：CPU 专家 matmul ~33 ms、GPU↔CPU 握手 ~23 ms（30 层 × 全设备同步读回；GPU 注意力等待 ~8 ms 是物理下限）、logits head **~7.5 ms**（Q8_0 540 MB × 3 pass @ 215 GB/s 跑满带宽——XL 配置的代价，Q4H 变体压到 ~3.6 ms）、MTP draft host 侧 ~2.8 ms/pass（ctx_dft 独立 scheduler）、GPU 计算 ~6 ms。VK 节点录制仅 ~0.2 ms/图（融合已覆盖，非瓶颈）。
+- 乒乓明细（L2 trace，含 trace 本身 ~40-100 µs 虚增）：`attn_post_norm` 16 KB ≈600 µs（含等 GPU 本层 ~200 µs + WDDM submit/fence ~350 µs）、`ffn_moe_topk` ~110 µs、`ffn_moe_down` 回传 ~25 µs（异步 ring，无同步）。
 - PP 每 pass 上传 ~10–17 GiB 专家（大 ubatch 下 256 专家全命中）。裸 H2D DMA 13.2 GB/s；应用内 ~4.4 GB/s（并发 compute 时的实际上限，见 R5）。**R5 之后 PP 是 compute-bound**：单 pass ≈3.0 s = ~5.0 TFLOPS（FP16 峰值 7.2 的 69%），上传 2.27 s 已完全被隐藏（上传字节 +46% 只慢 3%）。
 - 带宽探针 `tools/bw/vk_bw.exe`：H2D 13.2 / memcpy page→BAR 14.8 / BAR→page 0.2 GB/s（不可用）；dGPU 的 host-visible 堆在系统内存上，staging **零显存成本**。
 
@@ -38,6 +52,9 @@ pp2048 **672–676 t/s**，TG(MTP) **~31 t/s**，PPL 6.8903（与基线逐位一
 | R3 2026-11-25 | PP 上传路径：异步上传 ring + 大 batch 整层上传 | pp2048 398–422 → **447.6 / 461.4**（mmap+mlock） |
 | R4 2026-11-25 | 事件化拷贝同步（sched events） | pp2048 **537.3–541.7**；TG 无回归；PPL 逐位一致 |
 | R5 2026-11-25 | 大拷贝区轮转槽（应用侧 3 槽 ping-pong） | pp2048 537 → **672–676**（+25%）；探针上限 678；TG 无回归；PPL 逐位一致 |
+| R6 2026-11-25 | TG：Q4_K_XL 文件 + presync 合并同步 + Q4H head | TG 短prompt 31 → **39–40**（+27%），真实prompt 22.9 → 29.5；pp2048 672→655.8（−2.5%）；PPL 6.8131/6.7566（好于基线 6.8903） |
+
+**R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
 **R1**：MTP 下 `--moe-cache-mib` 纯负收益（19.1→17.2/12.8），已在 common 层"投机时自动禁用"。
 **R3**：① `ggml-vulkan.cpp` 异步上传 ring：2 槽系统内存 staging + timeline 保序，memcpy 流 4.3 → ~13 GB/s（`GGML_VK_DISABLE_UPLOAD_RING` 回退）；② `llama-context.cpp:sched_copy_experts` 大 batch 整层上传：选择数 ≥ `LLAMA_MOE_ALL_USED_MIN`(默认4)×n_expert 时跳过 ids 回读+每层排空（优惠券收集，浪费 <2% 字节；decode 不触发）。PPL 6.8903/6.8903/6.8902 PASS。
@@ -52,7 +69,9 @@ pp2048 **672–676 t/s**，TG(MTP) **~31 t/s**，PPL 6.8903（与基线逐位一
 - `--moe-cache-mib` 与 MTP 同开（已自动禁用）；`--moe-cache-cpu-share` 无效。
 - **`-cmoe` 与 `-ncmoe` 同开**：`-cmoe` 覆盖 `-ncmoe`（29 层：28.6 → 21.3）。
 - `-ncmoe` 过小：溢出后反复换入换出，比全 CPU 还慢（26:19.9，24:18.9）。
-- MTP `n_max` 4（13.6）/ 2（15.0）；3 最优。专家放 iGPU（pp 85.8 / tg 10.1）。
+- MTP `n_max` 4（13.6）/ 2（15.0）；3 最优。R6 复确：真实prompt 22.9→20.5→17.1（每多一个 draft = +1 pass head ~2 ms + verify batch 增大推高 CPU 逐对反量化）。专家放 iGPU（pp 85.8 / tg 10.1）。
+- **R6：`LLAMA_MOE_CPU_REPACK` 在 Q4_K 文件上也是负收益**（36.9 vs 37.5，且 8x8 gemm 布局的数值路径不同：acceptance 0.885 vs 0.850）。IQ 内核慢是**算反量化**，不是布局 —— repack 治不了 decode。
+- R6：`-t 7`（给提交线程留核）无益：39.5/39.9 vs `-t 8` 40.6。
 - "缩 ubatch 腾显存换 GPU 层"：`-ub 512→32` 仅省 26 MiB，不够一层（375 MiB）。
 
 **已实现、env 门控、默认关闭**
@@ -70,7 +89,9 @@ pp2048 **672–676 t/s**，TG(MTP) **~31 t/s**，PPL 6.8903（与基线逐位一
 - 显存余量：`-ncmoe 30`（腾 750 MiB）反而 638 < 644 → 不是显存换页问题。
 
 **测量注意**
-- `GGML_VK_PERF_LOGGER=1` 在本分支会触发 `ggml-vulkan.cpp:15611` 的 `compute_ctx.expired()` 断言（split 级批提交与日志器不兼容），当前不可用。
+- `GGML_VK_PERF_LOGGER=1` 在 PP 会触发 `compute_ctx.expired()` 断言（split 级批提交与日志器不兼容），**decode 下可用**（R6 验证）。首次出现的慢值（FA 2.7 ms、TOP_K 2.4 ms）是 pipeline 冷编译，稳态 FA 119 µs、TOP_K 23 µs。新增 `GGML_VK_REC_TRACE=1`：每 op 的 host 侧录制耗时。
+- L2 trace（`GGML_SCHED_TRACE_L2`）的每次拷贝数字含 fprintf ~40-100 µs 虚增，看相对值。
+- 热漂移：跨会话数字差 ±5-10%，对比一律同会话 A/B（R6 全部配对测量）。
 - 曾在 `-ub 1024` 观测到 53 t/s "断崖"，复跑为 409——是残留进程占显存的环境噪声，不是代码问题。测量前确认无残留 llama 进程。
 
 ## 5. 环境开关速查
@@ -84,6 +105,8 @@ pp2048 **672–676 t/s**，TG(MTP) **~31 t/s**，PPL 6.8903（与基线逐位一
 | `GGML_VK_DISABLE_UPLOAD_RING` | 0 | 设 1 回退同步 staging 上传 |
 | `GGML_VK_UPLOAD_TRACE` | 0 | 上传路径 wait/memcpy/submit 拆分与 GB/s |
 | `GGML_SCHED_TRACE` / `_L2` | 0 | 调度器 sync/copies/submit 汇总 / 每次拷贝明细 |
+| `GGML_SCHED_PRESYNC` | 1 | `0` = 关掉 R6 的 split 内合并预同步（回退逐拷贝同步） |
+| `GGML_VK_REC_TRACE` | 0 | Vulkan 每 op 的 host 侧录制耗时（R6 证实 decode 下录制仅 ~0.2 ms/图） |
 | `LLAMA_EXPERT_TRACE` | 0 | 专家上传调用、ids 回读、字节数 |
 | `GGML_CPU_PERF_LOGGER` / `GGML_CPU_MOE_TRACE` / `GGML_VK_PERF_LOGGER` | 0 | 每 op 耗时 |
 | `LLAMA_MOE_CACHE_MAX_BATCH` | 32 | moe-cache 批量门限 |
@@ -101,8 +124,11 @@ build/bin/llama-bench.exe -m <model> -p 2048 -n 0 -r 1 -b 2048 -ub 2048 \
 
 ## 7. 下一步
 
-1. **PP 已到设计上限**：探针（跳过 WAR 等待）678 vs 实测 674 → 上传/同步已不是瓶颈，PP 700+ 只能从 compute 拿。当前有效算力 ~5.0 TFLOPS（峰值 69%），热点是 `MUL_MAT_ID` 的 MMQ 路径（`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1，比普通 MUL_MAT 的 4 差一档）。可行方向：为 RDNA2/32 KB shmem 调 `m/l_warptile_mmqid_int`、或做 MUL_MAT_ID 专用 tile —— 每个变体都必须过 PPL。
-2. **两卡专家并行**（算法级，唯一能超线性提升 PP 的路）：每层 MoE 的 256 专家按行分给 dGPU/iGPU 并行算再求和；iGPU 是 UMA，专家权重可直接读 RAM（零上传）。需要图/scheduler 层支持 MUL_MAT_ID 行切分，风险高。
-3. **TG**：CPU 专家 matmul 带宽 46 → 65 GB/s（~53 ms/轮，最大单项）。
-4. **混合量化**：CPU 层 IQ3 / GPU 层 Q4（上传与 RAM 读字节各 -25%）；需原始权重或接受双重量化 + PPL 判定。
+1. **TG（去 50）**：现状 39-40（短prompt口径，R6）。轮内预算 ~88 ms：CPU matmul 33 + 握手 23 + head 3.6 + draft host 5.6 + GPU 6 + 杂项。可行阶梯：
+   a. **CPU batch-dot 内核**（算子级，最大单项）：vec_dot 逐 (行,token) 对反量化 → cne1 批化（寄存器内一次反量化点多 token，顺带省重复专家的二次反量化），Q4_K/Q5_K 手调 AVX2 有 1.3-1.5× 空间 → −8~12 ms。必须 bit-exact/双门验证。
+   b. **draft host 侧 2.8 ms/pass**（异步）：ctx_dft 独立 scheduler 的跨 context 往返（提交/图切换）；把 MTP draft 并进主图调度是根治，手术大。
+   c. **握手削减**：attn_post_norm 的 ~350 µs WDDM submit+fence 可试 host-visible 直写（免 staging memcpy）与 GPU 侧 router 合并输出；物理下限 ~200 µs/层。
+2. **PP 已到设计上限**：探针（跳过 WAR 等待）678 vs 实测 674 → 上传/同步已不是瓶颈，PP 700+ 只能从 compute 拿。当前有效算力 ~5.0 TFLOPS（峰值 69%），热点是 `MUL_MAT_ID` 的 MMQ 路径（`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1，比普通 MUL_MAT 的 4 差一档）。可行方向：为 RDNA2/32 KB shmem 调 `m/l_warptile_mmqid_int`、或做 MUL_MAT_ID 专用 tile —— 每个变体都必须过 PPL。
+3. **两卡专家并行**（算法级，唯一能超线性提升 PP 的路）：每层 MoE 的 256 专家按行分给 dGPU/iGPU 并行算再求和；iGPU 是 UMA，专家权重可直接读 RAM（零上传）。需要图/scheduler 层支持 MUL_MAT_ID 行切分，风险高；对 TG 的旧失败（tg 10.1）是三设备握手延迟，若做需按"层块"划分而非逐层。
+4. **混合量化**：CPU 层 Q4_K（已由 Q4_K_XL 文件等效达成）/ 更低 bpw 变体；head 可再探 q4_0/q3（PPL 判定）。
 5. **功耗测量**：LibreHardwareMonitor 或 CPU 占用代理（尚无数据）。
