@@ -220,8 +220,11 @@ struct tensor_metadata {
     ggml_type       target_type;
     tensor_category category;
     std::string     remapped_imatrix_name;
-    bool            allows_quantization;
-    bool            requires_imatrix;
+    // set by the caller when it has already run tensor_allows_quantization (and
+    // applied the copy-only explicit-override bypass); when left at the default
+    // the type getter runs the check itself
+    bool            allows_quantization = false;
+    bool            requires_imatrix = false;
 };
 
 //
@@ -799,7 +802,9 @@ static ggml_type llama_tensor_get_type_impl(quantize_state_impl & qs, ggml_type 
 
 // outer wrapper: determine the ggml_type that this tensor should be quantized to
 static ggml_type llama_tensor_get_type(quantize_state_impl & qs, const llama_model_quantize_params * params, const ggml_tensor * tensor, ggml_type default_type, const tensor_metadata & tm) {
-    if (!tensor_allows_quantization(params, qs.model.arch, tensor)) {
+    // when the caller has already computed tm.allows_quantization (which lets explicit
+    // --tensor-type overrides through even in copy-only mode), trust it
+    if (!tm.allows_quantization && !tensor_allows_quantization(params, qs.model.arch, tensor)) {
         return tensor->type;
     }
     if (params->token_embedding_type < GGML_TYPE_COUNT && tm.category == tensor_category::TOKEN_EMBD) {
@@ -1203,6 +1208,27 @@ static void llama_model_quantize_impl(const std::string & fname_inp, const std::
         gguf_add_tensor(ctx_outs[i_split].get(), tensor);
 
         metadata[i].allows_quantization = tensor_allows_quantization(params, model->arch, tensor);
+
+        // in copy-only mode, tensors named by an explicit --tensor-type /
+        // --output-tensor-type / --token-embedding-type override still quantize;
+        // everything else is a byte-for-byte copy
+        if (!metadata[i].allows_quantization && params->only_copy) {
+            const std::string tensor_name(tensor->name);
+            for (const auto & [pattern, qtype] : qs.tensor_type_patterns) {
+                if (std::regex_search(tensor_name, pattern)) {
+                    metadata[i].allows_quantization = true;
+                    break;
+                }
+            }
+            if (!metadata[i].allows_quantization && params->output_tensor_type < GGML_TYPE_COUNT &&
+                    metadata[i].category == tensor_category::OUTPUT) {
+                metadata[i].allows_quantization = true;
+            }
+            if (!metadata[i].allows_quantization && params->token_embedding_type < GGML_TYPE_COUNT &&
+                    metadata[i].category == tensor_category::TOKEN_EMBD) {
+                metadata[i].allows_quantization = true;
+            }
+        }
 
         if (metadata[i].allows_quantization) {
             metadata[i].target_type = llama_tensor_get_type(qs, params, tensor, default_type, metadata[i]);
