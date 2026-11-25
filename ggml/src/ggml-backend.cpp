@@ -1224,6 +1224,12 @@ struct ggml_backend_sched {
     // synchronization (pipeline parallelism, or host-weight uploads with
     // GGML_SCHED_EVENTS); decided per graph by split_graph, see there
     bool use_events;
+    // set in compute_splits when the split's non-weight input copies were
+    // preceded by one synchronize per involved backend, so the per-copy syncs
+    // inside copy_input find drained queues and are skipped. decode-style CPU
+    // splits have two small GPU->CPU inputs per layer and paid a full device
+    // synchronize (submit + fence wait) for each copy otherwise
+    bool split_inputs_presynced;
     // host weight copy destinations rotate over GGML_SCHED_MAX_COPIES-1
     // application-provided slot buffers (one per split, cyclically), with events
     // 1..N-1 tracking the last compute that read each slot: a copy only waits for
@@ -2225,7 +2231,7 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     static const bool no_war_wait = getenv("GGML_SCHED_NO_WAR_WAIT") != nullptr;
     if (!no_war_wait && sched->use_events && sched->events[split_backend_id][ev_slot] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][ev_slot]);
-    } else if (!no_war_wait) {
+    } else if (!no_war_wait && !sched->split_inputs_presynced) {
         ggml_backend_synchronize(split_backend);
     }
 
@@ -2237,11 +2243,13 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // try async copy, but if not possible, we can still use a sync copy without synchronizing the dst backend, since we handle the synchronization here with multiple copies and events
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
-        ggml_backend_synchronize(input_backend);
-        if (sched->use_events && sched->events[split_backend_id][ev_slot] != NULL) {
-            ggml_backend_event_synchronize(sched->events[split_backend_id][ev_slot]);
-        } else {
-            ggml_backend_synchronize(split_backend);
+        if (!sched->split_inputs_presynced) {
+            ggml_backend_synchronize(input_backend);
+            if (sched->use_events && sched->events[split_backend_id][ev_slot] != NULL) {
+                ggml_backend_event_synchronize(sched->events[split_backend_id][ev_slot]);
+            } else {
+                ggml_backend_synchronize(split_backend);
+            }
         }
         ggml_backend_tensor_copy(input, input_cpy);
     }
@@ -2363,6 +2371,50 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
+
+        // without event pipelining (decode-style graphs), a split with several
+        // non-weight inputs from another backend pays one full device
+        // synchronize (submit + fence wait) per input copy. synchronize each
+        // involved backend once here instead: the per-copy syncs in copy_input
+        // are then skipped (split_inputs_presynced) and find drained queues,
+        // which provides the same RAW (producer finished) and WAR (dst buffer
+        // free) ordering the per-copy syncs gave, minus the repeated submit.
+        // GPU splits whose inputs go through cpy_tensor_async (the upload
+        // ring) never take this path, so PP behavior is unchanged.
+        sched->split_inputs_presynced = false;
+        static const bool presync_enabled = [] {
+            const char * e = getenv("GGML_SCHED_PRESYNC");
+            return e == nullptr || strcmp(e, "0") != 0;
+        }();
+        if (presync_enabled && !sched->use_events && sched->n_copies == 1) {
+            int n_sync_inputs = 0;
+            for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                struct ggml_tensor * input = split->inputs[input_id];
+                if ((input->flags & GGML_TENSOR_FLAG_INPUT) || ggml_backend_sched_is_host_weight(input) ||
+                        !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                    continue;
+                }
+                if (ggml_backend_sched_get_tensor_backend(sched, input) != split_backend) {
+                    n_sync_inputs++;
+                }
+            }
+            if (n_sync_inputs >= 2) {
+                for (int input_id = 0; input_id < split->n_inputs; input_id++) {
+                    struct ggml_tensor * input = split->inputs[input_id];
+                    if ((input->flags & GGML_TENSOR_FLAG_INPUT) || ggml_backend_sched_is_host_weight(input) ||
+                            !sched->hv_tensor_requires_copy[hash_id(input)]) {
+                        continue;
+                    }
+                    ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
+                    if (input_backend != split_backend) {
+                        ggml_backend_synchronize(input_backend);
+                    }
+                }
+                ggml_backend_synchronize(split_backend);
+                sched->split_inputs_presynced = true;
+            }
+        }
+
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
