@@ -15559,6 +15559,32 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         ctx->device->debug_cmdbuf_idx = 0;
     }
 
+    // CPU-side command buffer recording cost per op (env-gated, zero overhead
+    // when unset). measures the host time spent in ggml_vk_build_graph, which
+    // for decode-sized graphs is a large fraction of the round: the GPU
+    // finishes small graphs before the host finishes recording them.
+    static int      vk_rec_trace = -1;
+    static int64_t  vk_rec_us[GGML_OP_COUNT] = {0};
+    static int64_t  vk_rec_n [GGML_OP_COUNT] = {0};
+    static int64_t  vk_rec_tot  = 0;
+    static int64_t  vk_rec_graphs = 0;
+    if (vk_rec_trace < 0) {
+        vk_rec_trace = getenv("GGML_VK_REC_TRACE") != nullptr ? 1 : 0;
+    }
+    if (vk_rec_trace && ++vk_rec_graphs % 20 == 0) {
+        fprintf(stderr, "[vk-rec] graphs = %lld, record = %.2f ms (%.3f ms/graph)\n",
+                (long long) vk_rec_graphs, vk_rec_tot/1000.0, vk_rec_tot/1000.0/20);
+        for (int op = 0; op < GGML_OP_COUNT; op++) {
+            if (vk_rec_n[op] > 0) {
+                fprintf(stderr, "[vk-rec]   %-28s calls = %-7lld total = %.2f ms\n",
+                        ggml_op_name((enum ggml_op) op), (long long) vk_rec_n[op], vk_rec_us[op]/1000.0);
+                vk_rec_us[op] = 0;
+                vk_rec_n[op]  = 0;
+            }
+        }
+        vk_rec_tot = 0;
+    }
+
     // queue scope, so it encloses every submit this evaluation makes.
     // closed when the function returns
     ggml_vk_debug_label queue_dbg(ctx->device->compute_queue->handle.get(), "ggml_backend_vk_graph_compute");
@@ -15966,7 +15992,17 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
                       (i + ctx->num_additional_fused_ops >= last_node) ||
                       (almost_ready && !ctx->almost_ready_fence_pending);
 
+        const int64_t t_rec_beg = vk_rec_trace ? ggml_time_us() : 0;
         bool enqueued = ggml_vk_build_graph(ctx, cgraph, i, cgraph->nodes[submit_node_idx], submit_node_idx, i + ctx->num_additional_fused_ops >= last_node, almost_ready, submit);
+        if (vk_rec_trace && enqueued) {
+            const int64_t dt = ggml_time_us() - t_rec_beg;
+            const int op_idx = (int) cgraph->nodes[i]->op;
+            if (op_idx >= 0 && op_idx < GGML_OP_COUNT) {
+                vk_rec_us[op_idx] += dt;
+                vk_rec_n [op_idx] += 1;
+            }
+            vk_rec_tot += dt;
+        }
 
         if (vk_perf_logger_enabled && enqueued) {
             compute_ctx = ggml_vk_get_compute_ctx(ctx);
