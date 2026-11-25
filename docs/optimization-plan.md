@@ -6,13 +6,14 @@
 
 ## 1. 最佳配置
 
-**TG 优先（R6，Q4_K_XL/Q4H 文件，21.0 GiB）**：
+**TG 优先（R6，UD-Q4_K_XL 文件，21.3 GiB）**：
 
 ```
 -ngl 99 -ncmoe 30 -dev Vulkan1 -t 8 -lm none -c 4096 -ctk q8_0 -ctv q8_0 \
   --spec-type draft-mtp --spec-draft-n-max 3
 ```
-TG(MTP) 短prompt **39–40 t/s**（真实prompt 29.5），pp2048 **655.8**，PPL 6.8131（Q4H head）/ 6.7566（q8_0 head），均好于基线 6.8903。`-ncmoe 29` 在 `-c 4096` 下溢出（TG 12.9）。
+TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**，PPL **6.7566**（好于基线 6.8903）。`-ncmoe 29` 在 `-c 4096` 下溢出（TG 12.9）。
+注：Q4H 变体（head→q4_K，TG 39-40）已搁置——HEAD 重量化的质量损失不可逆，非必要不用；文件保留在 `F:\LLM\Qwen3.6-35B-A3B\` 备用。
 
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
