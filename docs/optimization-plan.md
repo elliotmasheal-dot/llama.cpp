@@ -66,6 +66,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 
 **反模式（勿做）**
 - `-t 16`：SMT 与 expert 核竞争（tg 4.2 vs 8 线程 8.1）。
+- **R6：MTP decode 对任何影响精度的改动罚两次**。Q4_K→Q3_K CPU 层重量化（字节 −28%，CPU matmul 轮时 94→89 ms ✓）但双重量化噪声把 acceptance 0.850→0.788（mean len 3.53→3.34，−5.4%）→ TG 36.5/37.4 vs 37.5/37.7，**净负**。同机制：q8 KV 也会动 acceptance。速度类优化必须保持数值路径不变（S1/presync 类），质量类改动要在 acceptance 维度上重新估值，不能只看 PPL。
 - 默认 mmap 载入专家：68 pp / 12.3 tg（pinned 136/14.9）。
 - `--moe-cache-mib` 与 MTP 同开（已自动禁用）；`--moe-cache-cpu-share` 无效。
 - **`-cmoe` 与 `-ncmoe` 同开**：`-cmoe` 覆盖 `-ncmoe`（29 层：28.6 → 21.3）。
@@ -125,11 +126,10 @@ build/bin/llama-bench.exe -m <model> -p 2048 -n 0 -r 1 -b 2048 -ub 2048 \
 
 ## 7. 下一步
 
-1. **TG（去 50）**：现状 37.5（Q4_K_XL 口径，短prompt；Q4H 变体 39-40 已搁置）。轮内预算 ~93 ms：CPU matmul ~33（**带宽受限**，1.74 GB/round @ ~50 GB/s）+ 握手 ~23 + head ~7.5 + draft ~11.8 + GPU ~6 + 杂项。可行阶梯（批内核已由 pinned 实验否决，勿做）：
-   a. **CPU 层减字节**（−8~12 ms）：CPU 层专家重量化到 Q3_K/IQ3_S（GPU 层保持 Q4_K，head 不动）——`llama-quantize --tensor-type` 按层 pattern 现在可用（`89576cb70`）；字节 −25%，质量由 PPL 门判定（用户裁决 head 不可动，body 的量化取舍需用户点头）。
-   b. **握手削减**（−5~8 ms）：attn_post_norm 的 ~350 µs WDDM submit+fence 可试 host-visible 直写（免 staging memcpy）与 GPU 侧 router 合并输出；物理下限 ~200 µs/层。
-   c. **draft host 侧 ~2.8 ms/pass**：录制与 GPU 执行重叠（WDDM 锁争用），减提交实测中性已回退；根治要并进主图调度，手术大。
-   d. **iGPU 层块专家**（颠覆性，TG 版）：给 680M 分 8-10 个 CPU 层的专家（UMA 零上传），DDR5 共享带宽下 CPU+iGPU 合计 ~55-60 GB/s → −6~8 ms；旧 tg 10.1 失败是三设备逐层握手，需按"层块"划分规避。
+1. **TG（去 50）**：现状 37.5（Q4_K_XL 口径，短prompt；Q4H/Q3CPU 变体已测负并否决——质量类改动双重罚，见 §4）。轮内预算 ~93 ms：CPU matmul ~33（**带宽受限**，1.74 GB/round @ ~50 GB/s，字节减不动）+ 握手 ~23（WDDM submit+fence ~350 µs/层是 RAW 物理成本，地板 ~15 ms）+ head ~7.5（head 字节不许动）+ draft ~11.8 + GPU ~6 + 杂项。**增量路径已尽，剩下的都是结构性手术**：
+   a. **draft ctx 并进主图调度**（−4~6 ms）：draft pass ~5.9 ms 中 host 侧 ~2.8 ms 是 ctx_dft 独立 scheduler 的跨 context 往返；根治需把 MTP 头的 forward 并进主 scheduler（图类型/KV/采样链改造）。
+   b. **iGPU 层块专家**（−6~8 ms）：给 680M 分 8-10 个 CPU 层的专家（UMA 零上传）；注意瓶颈是 DDR5 **带宽共享**而非算力，iGPU 读 sysRAM 与 CPU 读同源，合计带宽 ~55-60 GB/s 封顶 → 省 6-8 ms 上限；旧 tg 10.1 失败是三设备逐层握手，必须按"层块"划分（前 N 层归 iGPU）规避。
+   c. 微项：S2 host-visible 直写（−1~2 ms）、`p_min` 早停调优（真实协议 −1~2 ms）、PP/tG 的 Q4_K MMQ tile（§7.2 顺带）。
 2. **PP 已到设计上限**：探针（跳过 WAR 等待）678 vs 实测 674 → 上传/同步已不是瓶颈，PP 700+ 只能从 compute 拿。当前有效算力 ~5.0 TFLOPS（峰值 69%），热点是 `MUL_MAT_ID` 的 MMQ 路径（`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1，比普通 MUL_MAT 的 4 差一档）。可行方向：为 RDNA2/32 KB shmem 调 `m/l_warptile_mmqid_int`、或做 MUL_MAT_ID 专用 tile —— 每个变体都必须过 PPL。
 3. **两卡专家并行**（算法级，唯一能超线性提升 PP 的路）：每层 MoE 的 256 专家按行分给 dGPU/iGPU 并行算再求和；iGPU 是 UMA，专家权重可直接读 RAM（零上传）。需要图/scheduler 层支持 MUL_MAT_ID 行切分，风险高；对 TG 的旧失败（tg 10.1）是三设备握手延迟，若做需按"层块"划分而非逐层。
 4. **混合量化**：CPU 层 Q4_K（已由 Q4_K_XL 文件等效达成）/ 更低 bpw 变体；head 可再探 q4_0/q3（PPL 判定）。
