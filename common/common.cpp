@@ -1779,11 +1779,22 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
-    // the MoE cache is only read for single-token ubatches; with MTP the target context always
-    // verifies n_max + 1 tokens, so caching the experts there is a net loss (measured on a
-    // RX 6700S: 19.9 t/s without the cache, 17.2 t/s with it, and the device budget it takes
-    // away from the regular buffers makes the no-cache path even slower)
-    if (cparams.moe_cache_size > 0 && params.speculative.disables_moe_cache()) {
+    // the MoE cache is only read for small ubatches; with MTP the target context always
+    // verifies n_max + 1 tokens, so caching the experts there is a net loss at short context
+    // (measured on a RX 6700S: 19.9 t/s without the cache, 17.2 t/s with it, and the device budget
+    // it takes away from the regular buffers makes the no-cache path even slower).
+    // LLAMA_MOE_CACHE_WITH_MTP=1 keeps the cache with MTP: also measured negative at long
+    // context (10k-token prompt, -ncmoe 30, pool 448 MiB: 4.05 t/s with vs 4.9 t/s without,
+    // and PP 27.6 vs 56.7 t/s) - a verify batch selects ~28-32 distinct experts per layer,
+    // an 8-slot pool churns completely every round, and the slot update pays an ids readback
+    // plus a full pipeline synchronize per layer per round (llama_moe_cache::copy).
+    // the long-context fix that does work is LLAMA_MOE_CPU_ROUTER + a large -ubatch, see
+    // docs/optimization-plan.md.
+    static const bool moe_cache_with_mtp = [] {
+        const char * e = getenv("LLAMA_MOE_CACHE_WITH_MTP");
+        return e != nullptr && strcmp(e, "0") != 0;
+    }();
+    if (cparams.moe_cache_size > 0 && params.speculative.disables_moe_cache() && !moe_cache_with_mtp) {
         LOG_WRN("%s: speculative decoding does not use the MoE cache, disabling it\n", __func__);
         cparams.moe_cache_size      = 0;
         cparams.moe_cache_cpu_share = 0.0f;

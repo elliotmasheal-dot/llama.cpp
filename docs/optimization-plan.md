@@ -15,6 +15,15 @@
 TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**，PPL **6.7566**（好于基线 6.8903）。`-ncmoe 29` 在 `-c 4096` 下溢出（TG 12.9）。
 注：Q4H 变体（head→q4_K，TG 39-40）已搁置——HEAD 重量化的质量损失不可逆，非必要不用；文件保留在 `F:\LLM\Qwen3.6-35B-A3B\` 备用。
 
+**长 prompt / 大 ctx（R7，实际工况：10k prompt + `-c 16384`）**：
+
+```
+-ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none -c 16384 -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 3 -ub 2048      # + LLAMA_MOE_CPU_ROUTER=1
+```
+10k prompt：PP **201.4**（基线 56.7，3.6×）、TG **27.9**（基线 4.9，**5.7×**，恢复到短prompt 水平）；短prompt 同配置 PP 217 / TG 27.8（无回归）；PPL **6.7502** PASS（−0.09% vs 6.7566）。
+纯 PP 变体（去掉 `LLAMA_MOE_CPU_ROUTER=1`）：PP **238.2** / TG 20.3。`-ub 4096` 与 2048 持平（PP 已到管线瓶颈）。
+
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
 ```
@@ -54,8 +63,17 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | R4 2026-11-25 | 事件化拷贝同步（sched events） | pp2048 **537.3–541.7**；TG 无回归；PPL 逐位一致 |
 | R5 2026-11-25 | 大拷贝区轮转槽（应用侧 3 槽 ping-pong） | pp2048 537 → **672–676**（+25%）；探针上限 678；TG 无回归；PPL 逐位一致 |
 | R6 2026-11-25 | TG：Q4_K_XL 文件 + presync 合并同步 + Q4H head | TG 短prompt 31 → **39–40**（+27%），真实prompt 22.9 → 29.5；pp2048 672→655.8（−2.5%）；PPL 6.8131/6.7566（好于基线 6.8903） |
+| R7 2026-11-25 | 长prompt塌陷定位（WDDM 显存悬崖）+ 工况配置 | 10k prompt MTP：PP 56.7 → **201.4**（3.6×），TG 4.9 → **27.9**（5.7×）；PPL 6.7502 PASS |
 
 **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
+
+**R7**：长 prompt 塌陷三重根源，全部同会话配对测量（协议：10k-token prompt = fox 句 ×715，`-c 16384`，MTP3，Q4_K_XL）：
+① **WDDM 显存悬崖是主因**。`-c` 从 4096 → 16384 后 KV+compute 吃掉显存，把 R5 的 3×136 MiB 权重轮转槽区推进换页区——每 pass 的专家上传（恒定 13.9 GB/pass @ ub2048）从 3.4 s 起随 KV 位置恶化到 8.9 s（warmup 里见过 29–33 s，等效 ~0.45 GB/s）。llama-bench 铁证：`-p 10000` 下 **ncmoe 30→31（腾一层 486 MiB）PP 125.5 → 259.6（2.07×），33 不再更好**——悬崖是一次跳变，与 §4 的 "-ub 1024 断崖 / 残留进程" 同源。CLI 在 `-c 16384` 下悬崖位置更高（ncmoe 31 仍 89 t/s，33 才越过），因为 bench 的 auto-ctx≈10.4k 比 16384 少 ~1.2 GB KV。
+② **`-ub 2048` 摊薄上传**（每图 13.9 GB 恒定，ubatch 大 4× = 每 token 上传 1/4）：ncmoe 30 下 PP 56.7 → 88.4；4096 无进一步收益（管线瓶颈）。
+③ **`LLAMA_MOE_CPU_ROUTER=1` 消每层路由下传同步点**：短 ctx 下曾测微亏（30.6 vs 31.6），但那是在显存过载区的读数；健康档下短 ctx 无代价（27.8 vs 27.9），长 ctx 下 TG +37%（20.3 → 27.9），代价是 PP −15%（238 → 201，路由小算子在 CPU 多花时间）。verify 轮内的 ping-pong 同步等待本质是 **RAW 物理成本随在飞 GPU 工作量（即 ctx）放大**，减同步点数是唯一杠杆。
+**修复后 10k 工况 = 短 prompt 水平**（TG 27.9 vs 28.4），MTP 在长 ctx 下重新成立（无 MTP 同工况 16.1）。
+**稳定性警告**：`-ncmoe 31 + -c 12288` 与 `-ncmoe 31 + -c 16384 + router` 两次触发 `vk::Queue::submit: ErrorDeviceLost`（驱动级崩溃，复现见 build/adhoc-10k/run-S2/S3*.log）——悬崖边缘的显存配置会掉进驱动 bug，不要贴边调参；ncmoe 33 稳定。
+否决：`LLAMA_MOE_CACHE_WITH_MTP=1`（绕过 MTP 自动禁 cache，代码已留 env 门控）：448 MiB 池被 verify 批打穿（4 token×8 选择 ≈28-32 个不同专家/层/轮 vs ~8 槽，逐层 ids 回读+全管线排空），10k 实测 TG 4.05 vs 4.9、PP 27.6 vs 56.7，纯负。
 
 **R1**：MTP 下 `--moe-cache-mib` 纯负收益（19.1→17.2/12.8），已在 common 层"投机时自动禁用"。
 **R3**：① `ggml-vulkan.cpp` 异步上传 ring：2 槽系统内存 staging + timeline 保序，memcpy 流 4.3 → ~13 GB/s（`GGML_VK_DISABLE_UPLOAD_RING` 回退）；② `llama-context.cpp:sched_copy_experts` 大 batch 整层上传：选择数 ≥ `LLAMA_MOE_ALL_USED_MIN`(默认4)×n_expert 时跳过 ids 回读+每层排空（优惠券收集，浪费 <2% 字节；decode 不触发）。PPL 6.8903/6.8903/6.8902 PASS。
@@ -75,6 +93,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 - **R6：`LLAMA_MOE_CPU_REPACK` 在 Q4_K 文件上也是负收益**（36.9 vs 37.5，且 8x8 gemm 布局的数值路径不同：acceptance 0.885 vs 0.850）。IQ 内核慢是**算反量化**，不是布局 —— repack 治不了 decode。
 - R6：`-t 7`（给提交线程留核）无益：39.5/39.9 vs `-t 8` 40.6。
 - "缩 ubatch 腾显存换 GPU 层"：`-ub 512→32` 仅省 26 MiB，不够一层（375 MiB）。
+- **R7：大 ctx 下贴显存悬崖调 `-ncmoe`**：KV+compute 变大后悬崖位置上移（`-c 16384` 时 ncmoe 31 仍过载），过载不只掉速（PP 125→2.07× 差距）还可能触发 `ErrorDeviceLost` 驱动崩溃。每个 `-c` 档位都要重扫悬崖位置（见 §3 R7 与 §6 复现命令）。
 
 **已实现、env 门控、默认关闭**
 - CPU IQ4_XS 16×1 repack + AVX2 gemv（`LLAMA_MOE_CPU_REPACK=1`）：数值精确但 pp -32% / MTP -7%（带宽受限，换内核无用）。顺带抓掉 int16 累加溢出 bug——**kernel 改动必须 PPL/bit-exact 校验**。
@@ -112,7 +131,8 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | `LLAMA_EXPERT_TRACE` | 0 | 专家上传调用、ids 回读、字节数 |
 | `GGML_CPU_PERF_LOGGER` / `GGML_CPU_MOE_TRACE` / `GGML_VK_PERF_LOGGER` | 0 | 每 op 耗时 |
 | `LLAMA_MOE_CACHE_MAX_BATCH` | 32 | moe-cache 批量门限 |
-| `LLAMA_MOE_CPU_REPACK` / `_PLAIN` / `_ROUTER` | 0 | §4 的实验路径 |
+| `LLAMA_MOE_CACHE_WITH_MTP` | 0 | 1 = MTP 下保留 moe cache（R7 实测纯负，留 env 仅防重试） |
+| `LLAMA_MOE_CPU_REPACK` / `_PLAIN` / `_ROUTER` | 0 | §4 的实验路径（`_ROUTER=1` 见 §1 长prompt/TG 优先配置，R7 复测短 ctx 无代价） |
 
 ## 6. 复现
 
@@ -122,6 +142,15 @@ python scripts/bench/bench_moe.py --only ncmoe --ncmoe-values 41,36,33,30,28,26
 python scripts/bench/bench_moe.py --quick --only bench,mtp
 build/bin/llama-bench.exe -m <model> -p 2048 -n 0 -r 1 -b 2048 -ub 2048 \
   -ngl 99 -ncmoe 28 -dev Vulkan1 -t 8 -fa 1 -o md                # pp2048
+# R7 长prompt工况（10k prompt 全链路 + 显存悬崖扫描）：
+$sent = "The quick brown fox jumps over the lazy dog near the river bank. "
+($sent * 715).Trim() | Set-Content -NoNewline prompt-10k.txt     # ~10016 tokens
+build/bin/llama-bench.exe -m <model> -p 10000 -n 0 -r 1 -b 2048 -ub 2048 \
+  -ngl 99 -ncmoe 30,31,33 -dev Vulkan1 -t 8 -fa on -ctk q8_0 -ctv q8_0 -o md  # 悬崖定位
+build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none \
+  -st -c 16384 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 3 \
+  -ub 2048 --temp 0 --top-k 1 -seed 1234 -n 256 -f prompt-10k.txt            # 10k 全链路
+# （环境变量 LLAMA_MOE_CPU_ROUTER=1 时 TG 27.9 / PP 201，不设时 TG 20.3 / PP 238）
 ```
 
 ## 7. 下一步
