@@ -185,6 +185,32 @@ Findings:
 - Gate: 0.5% tolerance against the value in `scripts/bench/baseline.json`
   (1.0% for the CPU-only run). `--strict` turns a gate failure into exit code 1.
 
+## Expert placement is the dominant knob (follow-up, 2026-11-22)
+
+The baseline above uses `-ncmoe 41`, i.e. every expert weight in host RAM. That is
+not the fastest placement on this machine: each MoE layer moved to the GPU
+(≈375 MiB of experts) is worth about 1.2-1.5 t/s of decode, until the 8 GB device
+runs out of memory and the rate collapses.
+
+MTP decode, `-c 4096 -ctk q8_0 -ctv q8_0`, `-n 64`, temp 0:
+
+| `-ncmoe` | pp t/s | tg t/s |
+|---:|---:|---:|
+| 41 (baseline) | 121.3 | 20.3 |
+| 36 | 143.5 | 23.3 |
+| 33 | 157.8 | 25.5 |
+| 30 | 174.5 | 27.1 |
+| 28 (recommended) | 180.5 | 27.3 |
+| 26 (spills) | 58.1 | 19.9 |
+
+Without speculative decoding, llama-bench `-ncmoe 41 / 32 / 29` gives
+pp 114.5 / 134.8 / 145.2 and tg 15.44 / 17.95 / 19.20. Perplexity is 6.8903 for
+every placement, so this is a free speedup. Sweep it with
+`python scripts/bench/bench_moe.py --only ncmoe`; do not pass `-cmoe` together
+with `-ncmoe` (it pins every expert to the CPU and overrides the count).
+Details and the rest of the measured work are in
+[docs/optimization-plan.md](optimization-plan.md).
+
 ## Caveats
 
 - Laptop hardware: long runs can thermal-throttle. llama-bench numbers use

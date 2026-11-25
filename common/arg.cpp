@@ -2736,6 +2736,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "keep all Mixture of Experts (MoE) weights in the CPU",
         [](common_params & params) {
             params.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+            if (llm_moe_cpu_router_enabled()) {
+                // run the whole MoE subgraph (router included) on the CPU for these layers
+                params.tensor_buft_overrides.push_back({ LLM_FFN_ROUTER_REGEX, ggml_backend_cpu_buffer_type() });
+            }
         }
     ).set_env("LLAMA_ARG_CPU_MOE"));
     add_opt(common_arg(
@@ -2746,6 +2750,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.tensor_buft_overrides);
+            if (llm_moe_cpu_router_enabled()) {
+                // run the whole MoE subgraph (router included) on the CPU for these layers
+                llm_add_n_cpu_ffn_overrides(value, LLM_FFN_ROUTER_REGEX, params.tensor_buft_overrides);
+            }
         }
     ).set_env("LLAMA_ARG_N_CPU_MOE"));
     add_opt(common_arg(
@@ -4186,6 +4194,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "keep all Mixture of Experts (MoE) weights in the CPU for the draft model",
         [](common_params & params) {
             params.speculative.draft.tensor_buft_overrides.push_back(llm_ffn_exps_cpu_override());
+            if (llm_moe_cpu_router_enabled()) {
+                // run the whole MoE subgraph (router included) on the CPU for these layers
+                params.speculative.draft.tensor_buft_overrides.push_back({ LLM_FFN_ROUTER_REGEX, ggml_backend_cpu_buffer_type() });
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_CPU_MOE"));
     add_opt(common_arg(
@@ -4196,6 +4208,10 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             llm_add_n_cpu_ffn_overrides(value, LLM_FFN_EXPS_REGEX, params.speculative.draft.tensor_buft_overrides);
+            if (llm_moe_cpu_router_enabled()) {
+                // run the whole MoE subgraph (router included) on the CPU for these layers
+                llm_add_n_cpu_ffn_overrides(value, LLM_FFN_ROUTER_REGEX, params.speculative.draft.tensor_buft_overrides);
+            }
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_CPU_MOE"));
 

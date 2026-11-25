@@ -1783,12 +1783,49 @@ static void ggml_compute_forward_mul_mat_id(
 
 /////////////////////////////////
 
+// per-op timing, only for thread 0 (the other threads run the same op, so the times are comparable)
+static int64_t g_op_us[GGML_OP_COUNT] = {0};
+static int64_t g_op_n [GGML_OP_COUNT] = {0};
+static int64_t g_graph_us = 0;
+static int64_t g_graph_beg = 0;
+static int64_t g_graphs = 0;
+static int     g_trace = -1;
+
+void ggml_cpu_perf_logger_graph_start(void) {
+    if (g_trace < 0) {
+        g_trace = getenv("GGML_CPU_PERF_LOGGER") != NULL;
+    }
+    if (g_trace) {
+        g_graph_beg = ggml_time_us();
+    }
+}
+
+void ggml_cpu_perf_logger_graph_end(void) {
+    if (!g_trace) {
+        return;
+    }
+    g_graph_us += ggml_time_us() - g_graph_beg;
+    g_graphs++;
+    if (g_graphs % 20 == 0) {
+        fprintf(stderr, "[cpu-perf] graphs = %lld, total = %.2f ms (%.2f ms/graph)\n",
+                (long long) g_graphs, g_graph_us/1000.0, g_graph_us/1000.0/g_graphs);
+        for (int i = 0; i < GGML_OP_COUNT; i++) {
+            if (g_op_us[i] > 0) {
+                fprintf(stderr, "[cpu-perf]   %-28s calls = %-7lld total = %.2f ms\n",
+                        ggml_op_name((enum ggml_op) i), (long long) g_op_n[i], g_op_us[i]/1000.0);
+            }
+        }
+    }
+}
+
 static void ggml_compute_forward(struct ggml_compute_params * params, struct ggml_tensor * tensor) {
     GGML_ASSERT(params);
 
     if (tensor->op == GGML_OP_NONE || ggml_is_empty(tensor)) {
         return;
     }
+
+    const int64_t t_op_beg = (g_trace == 1 && params->ith == 0) ? ggml_time_us() : 0;
 
     // extra_buffer op?
     if (ggml_cpu_extra_compute_forward(params, tensor)) {
@@ -1910,7 +1947,24 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             } break;
         case GGML_OP_MUL_MAT_ID:
             {
+                static bool moe_trace_init = false;
+                static bool moe_trace      = false;
+                static int64_t moe_calls   = 0;
+                static int64_t moe_us      = 0;
+                if (!moe_trace_init) {
+                    moe_trace_init = true;
+                    moe_trace = getenv("GGML_CPU_MOE_TRACE") != NULL;
+                }
+                const int64_t t0 = (moe_trace && params->ith == 0) ? ggml_time_us() : 0;
                 ggml_compute_forward_mul_mat_id(params, tensor);
+                if (moe_trace && params->ith == 0) {
+                    moe_us += ggml_time_us() - t0;
+                    moe_calls++;
+                    if (moe_calls % 100 == 0) {
+                        fprintf(stderr, "[cpu-moe] calls = %lld, avg = %.3f ms, total = %.1f ms\n",
+                                (long long) moe_calls, moe_us/1000.0/(double) moe_calls, moe_us/1000.0);
+                    }
+                }
             } break;
         case GGML_OP_OUT_PROD:
             {
@@ -2211,6 +2265,10 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
             {
                 GGML_ABORT("fatal error");
             }
+    }
+    if (t_op_beg != 0) {
+        g_op_us[tensor->op] += ggml_time_us() - t_op_beg;
+        g_op_n [tensor->op]++;
     }
 }
 

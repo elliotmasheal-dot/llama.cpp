@@ -1334,7 +1334,33 @@ struct ggml_tensor * llama_model_loader::create_tensor(
                 if (std::regex_search(tensor_name, pattern)) {
                     if (overrides->buft == ggml_backend_cpu_buffer_type()) {
                         // when overriding to a CPU buffer, consider the extra buffer types
-                        buft = select_weight_buft(hparams, t_meta, op, buft_list_cpu);
+                        // for the MoE expert weights (computed on the CPU) skip the pinned host buffer types,
+                        // so that the CPU can use its repacked weight layouts
+                        buft_list_t buft_list_cpu_moe;
+                        const buft_list_t * buft_list_use = buft_list_cpu;
+                        // opt-in: put the CPU-computed MoE expert weights into the CPU extra buffer types
+                        // (e.g. the repacked layouts). Measured on an AVX2 machine: no faster than the
+                        // default path (the CPU MoE is memory-bandwidth bound), so it is disabled by default.
+                        const char * moe_repack_env = getenv("LLAMA_MOE_CPU_REPACK");
+                        const bool moe_repack = moe_repack_env != nullptr && strcmp(moe_repack_env, "0") != 0;
+                        const char * moe_plain_env = getenv("LLAMA_MOE_CPU_PLAIN");
+                        const bool moe_plain = moe_plain_env != nullptr && strcmp(moe_plain_env, "0") != 0;
+                        if (op == GGML_OP_MUL_MAT_ID && moe_plain) {
+                            // keep the expert weights in plain (pageable) CPU memory: no per-step copies to
+                            // the CPU compute buffer are needed and the CPU kernels can read them directly
+                            buft = ggml_backend_cpu_buffer_type();
+                        } else if (op == GGML_OP_MUL_MAT_ID && moe_repack) {
+                            for (const auto & cur : *buft_list_cpu) {
+                                if (ggml_backend_dev_host_buffer_type(cur.first) == cur.second) {
+                                    continue;
+                                }
+                                buft_list_cpu_moe.emplace_back(cur);
+                            }
+                            if (!buft_list_cpu_moe.empty()) {
+                                buft_list_use = &buft_list_cpu_moe;
+                            }
+                        }
+                        buft = select_weight_buft(hparams, t_meta, op, buft_list_use);
                         if (use_mmap) {
                             static std::once_flag once;
                             std::call_once(once, [] {

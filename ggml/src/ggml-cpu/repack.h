@@ -126,6 +126,19 @@ struct block_iq4_nlx16 {
 };
 
 static_assert(sizeof(block_iq4_nlx16) == 16 * sizeof(ggml_half) + QK4_NL * 8, "wrong iq4_nlx16 block size/padding");
+
+// IQ4_XS interleaved over 16 rows (one block_iq4_xs covers QK_K = 256 elements)
+// the layout is a byte-for-byte permutation of 16 consecutive block_iq4_xs:
+//   qs[ib][k][i] = qs byte (ib*16 + k) of the i-th row, ib = 0 .. QK_K/32-1
+struct block_iq4_xsx16 {
+    ggml_half d[16];                 // deltas for 16 rows
+    uint16_t  scales_h[16];          // high bits of the 6 bit scales for 16 rows
+    uint8_t   scales_l[16][4];       // low 4 bits of the 6 bit scales for 16 rows
+    uint8_t   qs[QK_K/32][16][16];   // nibbles / quants for 16 rows
+};
+
+static_assert(sizeof(block_iq4_xsx16) == 16 * sizeof(block_iq4_xs), "wrong iq4_xsx16 block size/padding");
+
 struct block_mxfp4x4 {
     uint8_t e[4];
     uint8_t qs[QK_MXFP4 * 2];
@@ -182,6 +195,11 @@ void ggml_gemm_mxfp4_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const v
 void ggml_gemm_mxfp4_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x4_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 void ggml_gemm_q8_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+// IQ4_XS x16 (AVX2, x86) -- the generic versions are the reference implementations
+void ggml_gemv_iq4_xs_16x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_iq4_xs_16x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemv_iq4_xs_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+void ggml_gemm_iq4_xs_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 #if defined __riscv_zvfh
 void ggml_quantize_mat_q8_0_4x1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);
 void ggml_quantize_mat_q8_K_4x1(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t k);

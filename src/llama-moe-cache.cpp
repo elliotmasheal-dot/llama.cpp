@@ -366,7 +366,16 @@ struct llama_moe_cache::impl {
         size_t bytes  = 0;
     };
 
-    static constexpr int64_t max_batch = 32;
+    // The cache is most effective for single-token generation (decode). Larger ubatches
+    // need up to n_tokens*n_expert_used slots per layer and advance the CRF clock by
+    // n_tokens, so they churn the cache; the no-cache path is then usually faster
+    // (MTP: 19.1 t/s without the cache, 17.2 with it), which is why speculative decoding
+    // disables the cache altogether (see common/common.cpp). The threshold can be
+    // overridden with LLAMA_MOE_CACHE_MAX_BATCH (e.g. for parallel decoding of several
+    // sequences, where the extra uploads are amortized by the wider batches).
+    static constexpr int64_t max_batch_default = 32;
+
+    int64_t max_batch = max_batch_default;
 
     int32_t n_expert_used;
 
@@ -417,6 +426,13 @@ struct llama_moe_cache::impl {
         }
         if (model.hparams.n_expert == 0 || n_expert_used == 0) {
             throw std::runtime_error("MoE cache requires a MoE model");
+        }
+
+        if (const char * env = getenv("LLAMA_MOE_CACHE_MAX_BATCH")) {
+            const int64_t v = atoll(env);
+            if (v > 0) {
+                max_batch = v;
+            }
         }
 
         // only cache layers that keep all of their experts in host memory, on the device the layer is assigned to
@@ -694,7 +710,8 @@ struct llama_moe_cache::impl {
         }
         const layer & l = layers[il];
 
-        // large batches use most experts of a layer, so they gain little from the cache and would evict the experts used in generation
+        // only decode ubatches read the cache by default: larger batches use most experts of a layer, gain little, and
+        // would evict the experts used in generation; speculative verify batches also churn the CRF clock (see max_batch)
         if (n_tokens == 0 || n_tokens > max_batch || std::min(n_tokens*n_expert_used, l.slot_map->ne[1]) > groups[l.ig].n_slots) {
             return nullptr;
         }

@@ -339,6 +339,17 @@ template <> void ggml_quantize_mat_t<8, GGML_TYPE_Q8_K>(const float * GGML_RESTR
     ggml_quantize_mat_q8_K_4x8(x, vy, n_per_row);
 }
 
+#if defined(__AVX2__)
+// on x86 the 16x1 kernels expect the activations in the plain row-major Q8_0 layout
+template <> void ggml_quantize_mat_t<1, GGML_TYPE_Q8_0>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t nrow, int64_t n_per_row) {
+    const ggml_from_float_t from_float = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0)->from_float;
+    const size_t row_size = ggml_row_size(GGML_TYPE_Q8_0, n_per_row);
+    for (int64_t r = 0; r < nrow; r++) {
+        from_float(x + r*n_per_row, (char *) vy + r*row_size, n_per_row);
+    }
+}
+#endif
+
 #if defined __riscv_zvfh
 template <> void ggml_quantize_mat_t<1, GGML_TYPE_Q8_0>(const float * GGML_RESTRICT x, void * GGML_RESTRICT vy, int64_t nrow, int64_t n_per_row) {
     assert(nrow == 4);
@@ -1649,6 +1660,164 @@ void ggml_gemv_iq4_nl_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t b
     }
 }
 
+// IQ4_XS interleaved over 16 rows. One block_iq4_xsx16 covers 16 rows x QK_K elements,
+// the activations (Q8_0) are in the plain row-major layout.
+#endif // __riscv_zvfh
+
+void ggml_gemv_iq4_xs_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int ncols_interleaved = 16;
+    const int nb                = n / QK_K;              // super-blocks per row
+    const int nsub              = QK_K / QK8_0;          // Q8_0 blocks (32 values) per super-block
+
+    assert(nr == 1);
+    assert(n % QK_K == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+
+    float sumf[16];
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_iq4_xsx16 * b_ptr = (const block_iq4_xsx16 *) vx + (x * nb);
+
+        for (int j = 0; j < ncols_interleaved; j++) sumf[j] = 0.0f;
+        for (int l = 0; l < nb; l++) {
+            for (int ib = 0; ib < nsub; ib++) {
+                const block_q8_0 * aib = a_ptr + l * nsub + ib;
+                const float ad = GGML_CPU_FP16_TO_FP32(aib->d);
+                for (int j = 0; j < ncols_interleaved; j++) {
+                    const int ls = ((b_ptr[l].scales_l[j][ib/2] >> 4*(ib%2)) & 0xf) |
+                                   (((b_ptr[l].scales_h[j] >> 2*ib) & 3) << 4);
+                    const float dl = GGML_CPU_FP16_TO_FP32(b_ptr[l].d[j]) * (ls - 32) * ad;
+                    int sumi = 0;
+                    for (int k = 0; k < QK8_0 / 2; k++) {
+                        const uint8_t q = b_ptr[l].qs[ib][k][j];
+                        sumi += kvalues_iq4nl[q & 0x0F] * aib->qs[k];
+                        sumi += kvalues_iq4nl[q >> 4]   * aib->qs[k + QK8_0 / 2];
+                    }
+                    sumf[j] += sumi * dl;
+                }
+            }
+        }
+        for (int j = 0; j < ncols_interleaved; j++) s[x * ncols_interleaved + j] = sumf[j];
+    }
+}
+
+void ggml_gemm_iq4_xs_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const size_t src1_col_stride = ggml_row_size(GGML_TYPE_Q8_0, n);
+
+    for (int r = 0; r < nr; r++) {
+        ggml_gemv_iq4_xs_16x1_q8_0_generic(n, s + r*bs, bs, vx, (const char *) vy + r*src1_col_stride, 1, nc);
+    }
+}
+
+#if defined(__AVX2__)
+#include <immintrin.h>
+
+// 16 rows of IQ4_XS (QK_K = 256) times a Q8_0 activation vector, AVX2 version
+static void ggml_gemv_iq4_xs_16x1_q8_0_avx2(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const int ncols_interleaved = 16;
+    const int nb                = n / QK_K;
+    const int nsub              = QK_K / QK8_0;
+
+    assert(nr == 1);
+    assert(n % QK_K == 0);
+    assert(nc % ncols_interleaved == 0);
+
+    UNUSED(bs);
+    UNUSED(nr);
+
+    const __m128i lut  = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+    const __m128i m0f  = _mm_set1_epi8(0x0F);
+    const __m256i i32_32 = _mm256_set1_epi32(32);
+
+    const block_q8_0 * a_ptr = (const block_q8_0 *) vy;
+    for (int x = 0; x < nc / ncols_interleaved; x++) {
+        const block_iq4_xsx16 * b_ptr = (const block_iq4_xsx16 *) vx + (x * nb);
+
+        __m256 sumf0 = _mm256_setzero_ps();
+        __m256 sumf1 = _mm256_setzero_ps();
+
+        for (int l = 0; l < nb; l++) {
+            const block_iq4_xsx16 * b = b_ptr + l;
+            const block_q8_0 * al = a_ptr + l * nsub;
+
+            const __m256 d_lo = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b->d)));
+            const __m256 d_hi = _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (b->d + 8)));
+
+            for (int ib = 0; ib < nsub; ib++) {
+                const block_q8_0 * aib = al + ib;
+                const float ad = GGML_CPU_FP16_TO_FP32(aib->d);
+                const __m256 ad_v = _mm256_set1_ps(ad);
+
+                // per row scale for this sub-block: d[j] * (ls - 32) * a.d
+                uint8_t ls8[16];
+                for (int j = 0; j < 16; j++) {
+                    const uint8_t lo = (b->scales_l[j][ib >> 1] >> ((ib & 1) * 4)) & 0x0F;
+                    const uint8_t hi = (uint8_t) ((b->scales_h[j] >> (2*ib)) & 0x03);
+                    ls8[j] = (uint8_t) (lo | (hi << 4));
+                }
+                const __m256i ls_lo = _mm256_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) ls8));
+                const __m256i ls_hi = _mm256_cvtepu8_epi32(_mm_loadu_si128((const __m128i *) (ls8 + 8)));
+                const __m256 sc_lo = _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(ls_lo, i32_32)), d_lo), ad_v);
+                const __m256 sc_hi = _mm256_mul_ps(_mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_sub_epi32(ls_hi, i32_32)), d_hi), ad_v);
+
+                // both the quantized levels (kvalues_iq4nl holds +-127 levels, not
+                // the 4 bit codes) and the Q8_0 activations are 8 bit, so a single
+                // product fits in int16 but the sum over 32 of them does not: widen
+                // every product to int32 before accumulating.
+                __m256i acc0 = _mm256_setzero_si256(); // rows 0..7,  elements j
+                __m256i acc1 = _mm256_setzero_si256(); // rows 8..15, elements j
+                __m256i acc2 = _mm256_setzero_si256(); // rows 0..7,  elements j+16
+                __m256i acc3 = _mm256_setzero_si256(); // rows 8..15, elements j+16
+                for (int k = 0; k < QK8_0 / 2; k++) {
+                    const __m128i q  = _mm_loadu_si128((const __m128i *) (b->qs[ib][k]));
+                    const __m128i lo = _mm_shuffle_epi8(lut, _mm_and_si128(q, m0f));
+                    const __m128i hi = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_epi16(q, 4), m0f));
+                    const __m256i vlo = _mm256_cvtepi8_epi16(lo);
+                    const __m256i vhi = _mm256_cvtepi8_epi16(hi);
+                    const __m256i pa = _mm256_set1_epi16((int8_t) aib->qs[k]);
+                    const __m256i pb = _mm256_set1_epi16((int8_t) aib->qs[k + QK8_0 / 2]);
+                    // |product| <= 127*127 fits int16, no saturation needed
+                    const __m256i plo = _mm256_mullo_epi16(vlo, pa);
+                    const __m256i phi = _mm256_mullo_epi16(vhi, pb);
+                    acc0 = _mm256_add_epi32(acc0, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(plo)));
+                    acc1 = _mm256_add_epi32(acc1, _mm256_cvtepi16_epi32(_mm256_extracti128_si256(plo, 1)));
+                    acc2 = _mm256_add_epi32(acc2, _mm256_cvtepi16_epi32(_mm256_castsi256_si128(phi)));
+                    acc3 = _mm256_add_epi32(acc3, _mm256_cvtepi16_epi32(_mm256_extracti128_si256(phi, 1)));
+                }
+
+                const __m256i a32_lo = _mm256_add_epi32(acc0, acc2);
+                const __m256i a32_hi = _mm256_add_epi32(acc1, acc3);
+                sumf0 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a32_lo), sc_lo, sumf0);
+                sumf1 = _mm256_fmadd_ps(_mm256_cvtepi32_ps(a32_hi), sc_hi, sumf1);
+            }
+        }
+
+        _mm256_storeu_ps(s + x * ncols_interleaved,     sumf0);
+        _mm256_storeu_ps(s + x * ncols_interleaved + 8, sumf1);
+    }
+}
+#endif
+
+void ggml_gemv_iq4_xs_16x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+#if defined(__AVX2__)
+    ggml_gemv_iq4_xs_16x1_q8_0_avx2(n, s, bs, vx, vy, nr, nc);
+#else
+    ggml_gemv_iq4_xs_16x1_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+#endif
+}
+
+void ggml_gemm_iq4_xs_16x1_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+    const size_t src1_col_stride = ggml_row_size(GGML_TYPE_Q8_0, n);
+
+    for (int r = 0; r < nr; r++) {
+        ggml_gemv_iq4_xs_16x1_q8_0(n, s + r*bs, bs, vx, (const char *) vy + r*src1_col_stride, 1, nc);
+    }
+}
+
+#if defined __riscv_zvfh
 void ggml_gemv_q8_0_16x1_q8_0_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
     const int qk                = QK8_0;
     const int nb                = n / qk;
@@ -4118,6 +4287,58 @@ static int repack_iq4_nl_to_iq4_nl_16_bl(struct ggml_tensor * t, int interleave_
     GGML_UNUSED(data_size);
 }
 
+static block_iq4_xsx16 make_block_iq4_xsx16(const block_iq4_xs * in) {
+    block_iq4_xsx16 out;
+
+    for (int i = 0; i < 16; i++) {
+        out.d[i]        = in[i].d;
+        out.scales_h[i] = in[i].scales_h;
+        memcpy(out.scales_l[i], in[i].scales_l, sizeof(out.scales_l[i]));
+    }
+
+    // interleave the quants: qs[ib][k][i] = qs byte (ib*16 + k) of the i-th row
+    for (int ib = 0; ib < QK_K/32; ib++) {
+        for (int k = 0; k < 16; k++) {
+            for (int i = 0; i < 16; i++) {
+                out.qs[ib][k][i] = in[i].qs[ib*16 + k];
+            }
+        }
+    }
+
+    return out;
+}
+
+static int repack_iq4_xs_to_iq4_xs_16_bl(struct ggml_tensor * t, int interleave_block, const void * GGML_RESTRICT data, size_t data_size) {
+    GGML_ASSERT(t->type == GGML_TYPE_IQ4_XS);
+    GGML_ASSERT(interleave_block == 1);
+
+    const block_iq4_xs    * src = (const block_iq4_xs   *) data;
+          block_iq4_xsx16 * dst = (      block_iq4_xsx16 *) t->data;
+
+    block_iq4_xs dst_tmp[16];
+
+    const int nrow              = ggml_nrows(t);
+    const int nrows_interleaved = 16;
+    const int nblocks           = t->ne[0] / QK_K;
+
+    GGML_ASSERT(data_size == (size_t) nrow * nblocks * sizeof(block_iq4_xs));
+
+    if (t->ne[1] % nrows_interleaved != 0) {
+        return -1;
+    }
+
+    for (int b = 0; b < nrow; b += nrows_interleaved) {
+        for (int64_t x = 0; x < nblocks; x++) {
+            for (int i = 0; i < nrows_interleaved; i++) {
+                dst_tmp[i] = src[x + i * nblocks];
+            }
+            *dst++ = make_block_iq4_xsx16(dst_tmp);
+        }
+        src += nrows_interleaved * nblocks;
+    }
+    return 0;
+}
+
 static block_mxfp4x4 make_block_mxfp4x4(block_mxfp4 * in, unsigned int blck_size_interleave) {
     block_mxfp4x4 out;
 
@@ -4315,6 +4536,12 @@ template <> int repack<block_q8_0, 8, 4>(struct ggml_tensor * t, const void * da
     return repack_q8_0_to_q8_0_4_bl(t, 8, data, data_size);
 }
 
+#if defined(__AVX2__)
+template <> int repack<block_iq4_xs, 1, 16>(struct ggml_tensor * t, const void * data, size_t data_size) {
+    return repack_iq4_xs_to_iq4_xs_16_bl(t, 1, data, data_size);
+}
+#endif
+
 #if defined __riscv_zvfh
 template <> int repack<block_q4_0, 1, 16>(struct ggml_tensor * t, const void * data, size_t data_size) {
     return repack_q4_0_to_q4_0_16_bl(t, 1, data, data_size);
@@ -4442,6 +4669,12 @@ template <> void gemv<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_
 }
 #endif
 
+#if defined(__AVX2__)
+template <> void gemv<block_iq4_xs, 1, 16, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemv_iq4_xs_16x1_q8_0(n, s, bs, vx, vy, nr, nc);
+}
+#endif
+
 // gemm
 template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PARAM_TYPE>
 void gemm(int, float *, size_t, const void *, const void *, int, int);
@@ -4544,6 +4777,12 @@ template <> void gemm<block_q8_0, 1, 16, GGML_TYPE_Q8_0>(int n, float * s, size_
 
 template <> void gemm<block_q2_K, 1, 16, GGML_TYPE_Q8_K>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
     ggml_gemm_q2_K_16x1_q8_K(n, s, bs, vx, vy, nr, nc);
+}
+#endif
+
+#if defined(__AVX2__)
+template <> void gemm<block_iq4_xs, 1, 16, GGML_TYPE_Q8_0>(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
+    ggml_gemm_iq4_xs_16x1_q8_0(n, s, bs, vx, vy, nr, nc);
 }
 #endif
 
@@ -4956,6 +5195,12 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
     static const ggml::cpu::repack::tensor_traits<block_iq4_nl, 4, 4, GGML_TYPE_Q8_0> iq4_nl_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_iq4_nl, 8, 8, GGML_TYPE_Q8_0> iq4_nl_8x8_q8_0;
 
+#if defined(__AVX2__)
+    // instance for IQ4_XS (16 rows interleaved, AVX2). Only used for the MoE expert
+    // tensors, which are the only IQ4_XS tensors that are computed on the CPU.
+    static const ggml::cpu::repack::tensor_traits<block_iq4_xs, 1, 16, GGML_TYPE_Q8_0> iq4_xs_16x1_q8_0;
+#endif
+
     // instance for MXFP4
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 4, 4, GGML_TYPE_Q8_0> mxfp4_4x4_q8_0;
     static const ggml::cpu::repack::tensor_traits<block_mxfp4, 8, 8, GGML_TYPE_Q8_0> mxfp4_8x8_q8_0;
@@ -5074,6 +5319,16 @@ static const ggml::cpu::tensor_traits * ggml_repack_get_optimal_repack_type(cons
                 return &q6_K_8x4_q8_K;
             }
         }
+#if defined(__AVX2__)
+    } else if (cur->type == GGML_TYPE_IQ4_XS) {
+        // only the MoE expert weights: these are the only IQ4_XS tensors that are computed on the CPU
+        // in the typical (partial) GPU offload configuration, and the 16x1 gemv needs the 3D layout
+        if (ggml_cpu_has_avx2() && ggml_n_dims(cur) == 3 && cur->ne[2] > 1 &&
+            cur->ne[0] % QK_K == 0 && cur->ne[1] % 16 == 0 &&
+            strstr(cur->name, "exps") != nullptr) {
+            return &iq4_xs_16x1_q8_0;
+        }
+#endif
     } else if (cur->type == GGML_TYPE_IQ4_NL) {
         if (ggml_cpu_has_avx2()) {
             if (cur->ne[1] % 8 == 0) {

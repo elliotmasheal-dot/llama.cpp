@@ -1779,6 +1779,16 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     cparams.moe_cache_size      = params.moe_cache_size;
     cparams.moe_cache_cpu_share = params.moe_cache_cpu_share;
 
+    // the MoE cache is only read for single-token ubatches; with MTP the target context always
+    // verifies n_max + 1 tokens, so caching the experts there is a net loss (measured on a
+    // RX 6700S: 19.9 t/s without the cache, 17.2 t/s with it, and the device budget it takes
+    // away from the regular buffers makes the no-cache path even slower)
+    if (cparams.moe_cache_size > 0 && params.speculative.disables_moe_cache()) {
+        LOG_WRN("%s: speculative decoding does not use the MoE cache, disabling it\n", __func__);
+        cparams.moe_cache_size      = 0;
+        cparams.moe_cache_cpu_share = 0.0f;
+    }
+
     return cparams;
 }
 

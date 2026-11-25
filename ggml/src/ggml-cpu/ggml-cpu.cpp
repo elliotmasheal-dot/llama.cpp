@@ -167,6 +167,9 @@ static enum ggml_status ggml_backend_cpu_graph_plan_compute(ggml_backend_t backe
     GGML_UNUSED(backend);
 }
 
+extern "C" void ggml_cpu_perf_logger_graph_start(void);
+extern "C" void ggml_cpu_perf_logger_graph_end(void);
+
 static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, struct ggml_cgraph * cgraph) {
     struct ggml_backend_cpu_context * cpu_ctx = (struct ggml_backend_cpu_context *)backend->context;
 
@@ -187,7 +190,10 @@ static enum ggml_status ggml_backend_cpu_graph_compute(ggml_backend_t backend, s
     cplan.abort_callback_data = cpu_ctx->abort_callback_data;
     cplan.use_ref             = cpu_ctx->use_ref;
 
-    return ggml_graph_compute(cgraph, &cplan);
+    ggml_cpu_perf_logger_graph_start();
+    const enum ggml_status status = ggml_graph_compute(cgraph, &cplan);
+    ggml_cpu_perf_logger_graph_end();
+    return status;
 }
 
 static const struct ggml_backend_i ggml_backend_cpu_i = {

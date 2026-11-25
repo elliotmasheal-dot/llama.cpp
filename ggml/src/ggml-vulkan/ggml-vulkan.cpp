@@ -14057,6 +14057,14 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     ggml_vk_destroy_buffer(ctx->prealloc_y);
     ggml_vk_destroy_buffer(ctx->prealloc_split_k);
     ggml_vk_destroy_buffer(ctx->prealloc_add_rms_partials);
+    // the upload ring has no pending DMA here: ggml_vk_synchronize above waited the
+    // transfer timeline, which covers every flushed upload
+    for (uint32_t s = 0; s < 2; s++) {
+        ggml_vk_destroy_buffer(ctx->upload_staging[s]);
+        ctx->upload_staging_value[s] = 0;
+    }
+    ctx->upload_staging_idx  = 0;
+    ctx->upload_staging_size = 0;
     ggml_vk_destroy_buffer(ctx->sync_staging);
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
@@ -14418,6 +14426,65 @@ static ggml_backend_buffer_type_t ggml_backend_vk_get_default_buffer_type(ggml_b
     return &ctx->device->buffer_type;
 }
 
+// async upload for pageable host memory (e.g. expert weights in plain CPU RAM),
+// a ring of two system-memory staging slots on the transfer queue:
+//   - wait the slot's previous DMA via the transfer timeline
+//   - memcpy into the slot eagerly (the recorded DMA reads it afterwards)
+//   - record the DMA and flush the transfer context, which signals the timeline
+// copy i's memcpy therefore overlaps copy i-1's DMA, and uploads run at transfer
+// speed instead of one full device sync per copy. the slots are in host-visible
+// system memory, so they cost no VRAM.
+static bool ggml_backend_vk_upload_staging_async(ggml_backend_vk_context * ctx, vk_context& cpy_ctx,
+        vk_buffer& dst, size_t dst_offset, const void * data, size_t size) {
+    static const bool ring_disabled = getenv("GGML_VK_DISABLE_UPLOAD_RING") != nullptr;
+    if (ring_disabled || !ctx->device->async_use_transfer_queue) {
+        return false;
+    }
+
+    // (re)allocate the slots: they must hold the largest copy seen so far. both slots
+    // are dropped and reallocated together, so growth waits for every pending DMA.
+    if (ctx->upload_staging[0] == nullptr || (ctx->upload_staging_size < size)) {
+        for (uint32_t s = 0; s < 2; s++) {
+            if (ctx->upload_staging[s] != nullptr && ctx->upload_staging_value[s] > 0) {
+                const vk::SemaphoreWaitInfo wi{ {}, 1, &ctx->transfer_semaphore.s, &ctx->upload_staging_value[s] };
+                VK_CHECK(ctx->device->device.waitSemaphores(wi, UINT64_MAX), "upload staging grow waitForSemaphores", ctx->device);
+            }
+            ggml_vk_destroy_buffer(ctx->upload_staging[s]);
+            ctx->upload_staging[s] = ggml_vk_create_buffer_check(ctx->device, size,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+            ctx->upload_staging_value[s] = 0;
+        }
+        ctx->upload_staging_size = size;
+    }
+
+    const uint32_t slot = ctx->upload_staging_idx++ % 2;
+
+    // wait until the DMA that previously used this slot has completed
+    if (ctx->upload_staging_value[slot] > 0) {
+        const vk::SemaphoreWaitInfo wi{ {}, 1, &ctx->transfer_semaphore.s, &ctx->upload_staging_value[slot] };
+        VK_CHECK(ctx->device->device.waitSemaphores(wi, UINT64_MAX), "upload staging slot waitForSemaphores", ctx->device);
+        ctx->upload_staging_value[slot] = 0;
+    }
+
+    // the DMA of this copy is recorded after the memcpy, so the data is in the slot
+    // before the queue can execute the copy
+    memcpy(ctx->upload_staging[slot]->ptr, data, size);
+
+    GGML_ASSERT(cpy_ctx->s != nullptr);
+    cpy_ctx->s->buffer->buf.copyBuffer(ctx->upload_staging[slot]->buffer, dst->buffer,
+        { vk::BufferCopy{ 0, dst_offset, size } });
+
+    // flush the transfer context: submits the DMA asynchronously and signals the
+    // timeline, on which the consuming compute submissions already wait
+    if (!ggml_vk_submit_transfer_ctx(ctx)) {
+        return false;
+    }
+    ctx->upload_staging_value[slot] = ctx->transfer_semaphore.value;
+
+    return true;
+}
+
 static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_tensor * tensor, const void * data, size_t offset,
                                                 size_t size, size_t n_copies, size_t stride_tensor, size_t stride_data) {
     VK_LOG_DEBUG("ggml_backend_vk_set_tensor_2d_async(" << size << ", " << n_copies << ")");
@@ -14443,6 +14510,20 @@ static void ggml_backend_vk_set_tensor_2d_async(ggml_backend_t backend, ggml_ten
     auto dst_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
 
     bool ret = ggml_vk_buffer_write_2d_async(cpy_ctx, buf, dst_offset, data, stride_data, stride_tensor, size, n_copies);
+
+    if (!ret && size == stride_data && size == stride_tensor && n_copies == 1) {
+        // contiguous copy of pageable memory: use the async upload ring (the DMA of
+        // copy i-1 overlaps the memcpy of copy i). the transfer context is flushed
+        // and reset inside, so it must not be used again on this path.
+        if (ggml_backend_vk_upload_staging_async(ctx, cpy_ctx, buf, dst_offset, data, size)) {
+            return;
+        }
+        if (ctx->device->async_use_transfer_queue) {
+            // ring setup failed: the transfer context was flushed and reset inside,
+            // get a fresh one for the synchronous staging path below
+            cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
+        }
+    }
 
     if (!ret) {
         const size_t staging_size = size * n_copies;
@@ -14600,9 +14681,10 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
             cpy_ctx = ggml_vk_get_compute_ctx(ctx);
         }
 
-        return ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
+        const bool wrote = ggml_vk_buffer_write_async(cpy_ctx, dst_buf,
                                           vk_tensor_offset(dst) + dst->view_offs,
                                           src->data, ggml_nbytes(src));
+        return wrote;
     }
 
     return false;
@@ -15471,6 +15553,8 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
     while (last_node > 0 && (ggml_vk_is_empty(cgraph->nodes[last_node]) || ((cgraph->nodes[last_node]->flags & GGML_TENSOR_FLAG_COMPUTE) == 0))) {
         last_node -= 1;
     }
+
+    // NOTE: graph_compute runs once per scheduler SPLIT, not per graph
 
     // Reserve tensor context space for all nodes
     ctx->tensor_ctxs.resize(cgraph->n_nodes);

@@ -3127,6 +3127,37 @@ ggml_status llama_context::graph_compute(
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
+    static const bool trace = getenv("LLAMA_EXPERT_TRACE") != nullptr;
+    static bool trace_hdr = false;
+    static int64_t trace_calls  = 0;
+    static int64_t trace_syncs  = 0;
+    static int64_t trace_us     = 0; // total time inside this callback
+    static int64_t trace_ids_us = 0; // ids readback + synchronize
+    static int64_t trace_bytes  = 0; // expert bytes copied
+    const int64_t t_start = trace ? ggml_time_us() : 0;
+          int64_t t_ids   = 0;       // set when the ids sync (if any) finished
+          size_t  n_bytes = 0;
+    struct trace_guard {
+        bool trace; int64_t t_start; int64_t * t_ids;
+        int64_t * calls; int64_t * syncs; int64_t * us; int64_t * ids_us; int64_t * bytes;
+        size_t  * n_bytes;
+        ~trace_guard() {
+            if (!trace) return;
+            const int64_t t_end = ggml_time_us();
+            (*calls)++;
+            (*us)     += t_end - t_start;
+            (*ids_us) += *t_ids != 0 ? *t_ids - t_start : 0;
+            (*bytes)  += (int64_t) *n_bytes;
+            if ((*calls) % 8 == 0) {
+                fprintf(stderr, "[expert-trace] calls = %lld, syncs = %lld, total = %.2f ms (%.3f ms/call)"
+                        " | ids = %.2f ms (%.3f ms/sync) | copy = %.2f ms | bytes = %.1f MiB\n",
+                        (long long) *calls, (long long) *syncs, (*us)/1000.0, (*us)/1000.0/(*calls),
+                        (*ids_us)/1000.0, (*syncs) > 0 ? (*ids_us)/1000.0/(*syncs) : 0.0,
+                        (*us - *ids_us)/1000.0, (*bytes)/1024.0/1024.0);
+            }
+        }
+    } trace_guard_inst = { trace, t_start, &t_ids, &trace_calls, &trace_syncs, &trace_us, &trace_ids_us, &trace_bytes, &n_bytes };
+
     // the slot maps of the MoE cache
     if (lctx->moe_cache && lctx->moe_cache->copy(backend, src, dst, graph)) {
         return true;
@@ -3152,9 +3183,38 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
     const size_t  expert_size = src->nb[2];
 
     if (ids != st.ids || (int64_t) st.used.size() != n_expert) {
+        // large batches select nearly every expert (coupon collector: 4 selections
+        // per expert leave <2% of experts unused), so reading the ids back and
+        // synchronizing the device for each layer is nearly pointless and stalls
+        // the expert uploads behind a full pipeline drain every layer. mark all
+        // experts used instead; the wasted upload bytes are bounded by that tail.
+        // small batches (decode) keep the exact readback below.
+        static const int64_t all_used_min = getenv("LLAMA_MOE_ALL_USED_MIN") ?
+            atoll(getenv("LLAMA_MOE_ALL_USED_MIN")) : 4;
+        if (all_used_min > 0 && (int64_t) ids->ne[0] * ids->ne[1] >= all_used_min * n_expert) {
+            st.used.assign(n_expert, true);
+            st.ids = ids;
+            if (trace) {
+                trace_hdr = true;
+                fprintf(stderr, "[expert-trace] dbg: large batch, uploading all %lld experts without ids readback\n",
+                        (long long) n_expert);
+            }
+            // fall through to the copy loop below
+        } else {
         st.ids_data.resize(ggml_nbytes(ids)/sizeof(int32_t));
         ggml_backend_tensor_get_async(backend, ids, st.ids_data.data(), 0, ggml_nbytes(ids));
         ggml_backend_synchronize(backend);
+        if (trace) {
+            trace_syncs++;
+            t_ids = ggml_time_us();
+        }
+        if (trace && !trace_hdr) {
+            trace_hdr = true;
+            fprintf(stderr, "[expert-trace] dbg: src buft = %s, dst buft = %s, dst size = %.1f MiB, type = %s, ids = %s\n",
+                    src->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(src->buffer)) : "null",
+                    dst->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(dst->buffer)) : "null",
+                    ggml_nbytes(dst)/1024.0/1024.0, ggml_type_name(src->type), ggml_type_name(ids->type));
+        }
 
         st.used.assign(n_expert, false);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
@@ -3166,6 +3226,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         }
 
         st.ids = ids;
+        }
     }
 
     // group consecutive experts and copy them together
@@ -3201,6 +3262,7 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         if (size > 0) {
             ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + offset, offset, size);
         }
+        n_bytes += size;
 
         first = last + 1;
     }

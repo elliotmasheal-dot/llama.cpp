@@ -2357,8 +2357,26 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 
     ggml_tensor * logits = nullptr;
 
+    // when the experts of this layer live in host memory, the CPU runs the whole MoE subgraph (router ->
+    // top-k -> experts -> weighted sum) in a single split. in that case the router must read the activation
+    // through the same 3D view that the experts use, otherwise the scheduler copies the same activation to
+    // the CPU twice (the 2D tensor for the router and the 3D view for the experts)
+    const bool host_experts =
+        down_exps != nullptr && down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer);
+    const bool host_router =
+        host_experts && probs_in == nullptr && gate_inp != nullptr && gate_inp->buffer != nullptr &&
+        ggml_backend_buffer_is_host(gate_inp->buffer);
+
+    if (host_router) {
+        cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+    }
+
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, n_tokens]
+        logits = build_lora_mm(gate_inp, cur); // [n_expert, 1, n_tokens] for a host router, [n_expert, n_tokens] otherwise
+        if (host_router) {
+            // a contiguous matmul result, so this is a free view back to 2D
+            logits = ggml_reshape_2d(ctx0, logits, n_expert, n_tokens);
+        }
         cb(logits, "ffn_moe_logits", il);
     } else {
         logits = probs_in;
@@ -2515,7 +2533,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const llama_moe_cache_lookup cache = moe_cache == nullptr ? llama_moe_cache_lookup{} :
         moe_cache->build_lookup(*this, { il, up_exps, gate_exps, down_exps, gate_up_exps, weight_before_ffn }, selected_experts);
 
-    cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
+    cur = host_router ? cur : ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
     if (weight_before_ffn) {
         // repeat cur to [n_embd, n_expert_used, n_tokens]

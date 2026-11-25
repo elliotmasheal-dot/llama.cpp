@@ -38,7 +38,7 @@ BENCH_DIR = Path(__file__).resolve().parent
 CORPUS = BENCH_DIR / "ppl-corpus.txt"
 BASELINE = BENCH_DIR / "baseline.json"
 
-DEFAULT_MODEL = Path(os.environ.get("BENCH_MODEL", r"F:\LLM\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"))
+DEFAULT_MODEL = Path(os.environ.get("BENCH_MODEL", r"F:\LLM\Qwen3.6-35B-A3B\Qwen3.6-35B-A3B-UD-IQ4_XS.gguf"))
 DEFAULT_BUILD = Path(os.environ.get("BENCH_BUILD", ROOT / "build"))
 
 # fixed prompt, about 630 tokens, same as the first baseline run
@@ -299,6 +299,83 @@ def run_ppl(build, model, chunks, cache_dir):
     return results
 
 
+RE_MEM = re.compile(r"load_tensors:\s+(\w+) model buffer size =\s*([\d.]+) MiB")
+RE_SPILL = re.compile(r"out of device memory|failed to allocate")
+
+
+def parse_mem(output):
+    """Collect the per-backend model buffer sizes printed by load_tensors."""
+    mem = {}
+    for backend, mib in RE_MEM.findall(output):
+        mem[backend] = float(mib)
+    return mem
+
+
+def run_ncmoe_scan(build, model, values, runs, cache_dir):
+    """Sweep the number of CPU MoE layers.
+
+    The cheapest way to speed up a hybrid MoE inference is to keep as many expert
+    weights on the GPU as fit into the VRAM. On an 8 GB card with this model the
+    decode rate grows by ~1.3 t/s per layer moved from the CPU to the GPU, up to
+    the point where the device runs out of memory, and then it falls off a cliff.
+    This step locates that boundary and reports the best value.
+    """
+    tool = find_tool(build, "llama-cli")
+    results = {}
+    for ncmoe in values:
+        entry = {"runs": [], "mem": {}}
+        # replace the fixed -ncmoe of CLI_BASE with the value under test
+        cmd_base = []
+        skip = False
+        for arg in CLI_BASE:
+            if skip:
+                skip = False
+                continue
+            if arg == "-ncmoe":
+                skip = True
+                continue
+            cmd_base.append(arg)
+        cmd_base += ["-ncmoe", str(ncmoe), "--spec-type", "draft-mtp", "--spec-draft-n-max", "3"]
+        for i in range(runs):
+            log(f"[ncmoe] n_cpu_moe={ncmoe} run {i + 1}/{runs} ...")
+            cmd = [
+                tool,
+                "-m", str(model),
+                "-p", PROMPT,
+                "-n", "64",
+                "-st",
+                "-c", "2048",
+                "--temp", "0",
+                "--top-k", "1",
+                "--seed", "1234",
+                "-lv", "4",
+            ] + cmd_base
+            # note: no -cmoe here, it overrides -ncmoe and pins every expert to the CPU
+            res = run(cmd)
+            timings = RE_TIMING.findall(res["output"])
+            item = {
+                "exit": res["exit"],
+                "seconds": res["seconds"],
+                "gen_t_s": float(timings[-1][1]) if timings else None,
+                "prompt_t_s": float(timings[-1][0]) if timings else None,
+            }
+            if RE_SPILL.search(res["output"]):
+                item["error"] = slowest_result(res)
+            if not timings:
+                item["error"] = slowest_result(res)
+                log(f"[ncmoe] n_cpu_moe={ncmoe} FAILED exit={res['exit']} {item['error']}")
+            else:
+                log(f"[ncmoe] n_cpu_moe={ncmoe} gen={item['gen_t_s']:.2f} t/s")
+            log_path = cache_dir / f"ncmoe-{ncmoe}-run{i + 1}.log"
+            log_path.write_text(res["output"], encoding="utf-8", errors="replace")
+            entry["runs"].append(item)
+            entry["mem"] = parse_mem(res["output"]) or entry["mem"]
+        results[f"ncmoe-{ncmoe}"] = aggregate(entry, "gen_t_s", "prompt_t_s")
+        results[f"ncmoe-{ncmoe}"]["n_cpu_moe"] = ncmoe
+        results[f"ncmoe-{ncmoe}"]["mem"] = entry["mem"]
+    return results
+
+
 def pct_delta(cur, base):
     if cur is None or base in (None, 0):
         return None
@@ -422,6 +499,30 @@ def write_report(out_dir, meta, results, baseline, gate_lines):
         lines.append(
             f"| {name} | {entry.get('ppl', float('nan')):.4f} | {entry.get('ppl_stddev', float('nan')):.4f} |"
         )
+    ncmoe = results.get("ncmoe") or {}
+    if ncmoe:
+        lines += [
+            "",
+            "## Tuned expert placement (`-ncmoe` scan, MTP decode)",
+            "",
+            "| n_cpu_moe | gen t/s | Vulkan1 model buffer MiB | Vulkan_Host MiB |",
+            "|---:|---:|---:|---:|",
+        ]
+        for name, entry in ncmoe.items():
+            mem = entry.get("mem") or {}
+            lines.append(
+                f"| {entry.get('n_cpu_moe', float('nan'))} | {entry.get('gen_t_s', float('nan')):.2f} | "
+                f"{mem.get('Vulkan1', float('nan')):.0f} | {mem.get('Vulkan_Host', float('nan')):.0f} |"
+            )
+        best = max(
+            (e for e in ncmoe.values() if e.get("gen_t_s") is not None),
+            key=lambda e: e["gen_t_s"],
+            default=None,
+        )
+        if best:
+            lines.append(
+                f"\nbest: `-ncmoe {best['n_cpu_moe']}` at {best['gen_t_s']:.2f} gen t/s"
+            )
     lines += ["", "## Gate", ""] + [f"- {ln}" for ln in gate_lines]
     path.write_text("\n".join(lines) + "\n", encoding="utf-8", errors="replace")
     return path
@@ -432,7 +533,8 @@ def main():
     parser.add_argument("--model", type=Path, default=DEFAULT_MODEL, help="GGUF model path")
     parser.add_argument("--build", type=Path, default=DEFAULT_BUILD, help="CMake build directory")
     parser.add_argument("--out-dir", type=Path, default=None, help="result directory")
-    parser.add_argument("--only", default="bench,cache,mtp,ppl", help="comma separated: bench,cache,mtp,ppl")
+    parser.add_argument("--only", default="bench,cache,mtp,ppl", help="comma separated: bench,cache,mtp,ppl,ncmoe")
+    parser.add_argument("--ncmoe-values", default="41,38,35,32,29,26", help="values for the ncmoe scan")
     parser.add_argument("--runs", type=int, default=2, help="repeat count for llama-cli matrices")
     parser.add_argument("--bench-reps", type=int, default=3, help="llama-bench repetitions")
     parser.add_argument("--ppl-chunks", type=int, default=12, help="perplexity chunks of 512 tokens")
@@ -447,7 +549,7 @@ def main():
         args.ppl_chunks = 4
 
     steps = {s.strip() for s in args.only.split(",") if s.strip()}
-    unknown = steps - {"bench", "cache", "mtp", "ppl"}
+    unknown = steps - {"bench", "cache", "mtp", "ppl", "ncmoe"}
     if unknown:
         raise SystemExit(f"unknown step(s): {sorted(unknown)}")
 
@@ -482,7 +584,7 @@ def main():
     except Exception:
         pass
 
-    results = {"llama_bench": {}, "cache": {}, "mtp": {}, "ppl": {}}
+    results = {"llama_bench": {}, "cache": {}, "mtp": {}, "ppl": {}, "ncmoe": {}}
     started = time.time()
     if "bench" in steps:
         results["llama_bench"] = run_bench(args.build, model, args.bench_reps)
@@ -490,6 +592,9 @@ def main():
         results["cache"] = run_cli_matrix(args.build, model, CACHE_CONFIGS, "cache", args.runs, out_dir)
     if "mtp" in steps:
         results["mtp"] = run_cli_matrix(args.build, model, MTP_CONFIGS, "mtp", args.runs, out_dir)
+    if "ncmoe" in steps:
+        values = [int(v) for v in args.ncmoe_values.split(",") if v.strip()]
+        results["ncmoe"] = run_ncmoe_scan(args.build, model, values, args.runs, out_dir)
     if "ppl" in steps:
         results["ppl"] = run_ppl(args.build, model, args.ppl_chunks, out_dir)
 

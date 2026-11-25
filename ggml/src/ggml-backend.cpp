@@ -2124,7 +2124,12 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
         return;
     }
 
-    // wait for the split backend to finish using the input before overwriting it
+    // wait for the split backend to finish using the input before overwriting it.
+    // NOTE: replacing this per-copy sync with a once-per-graph sync was measured to
+    // corrupt results (PPL = NaN) - there is an ordering dependency beyond the
+    // transfer timeline that only the per-copy sync provides (likely the copy
+    // regions of an input shared by multiple splits, or a fence-coverage gap in
+    // ggml_vk_synchronize). do not remove this sync without instrumented proof.
     if (sched->events[split_backend_id][sched->cur_copy] != NULL) {
         ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
     } else {
@@ -2216,6 +2221,31 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
 
     int prev_backend_id = -1;
 
+    static const bool trace = getenv("GGML_SCHED_TRACE") != nullptr;
+    static int64_t trace_calls    = 0;
+    static int64_t trace_us_sync  = 0;
+    static int64_t trace_us_copy  = 0;
+    static int64_t trace_us_submit = 0;
+    static int64_t trace_us_total = 0;
+    static int64_t trace_us_backend[GGML_SCHED_MAX_BACKENDS] = {0};
+    static int64_t trace_n_backend  [GGML_SCHED_MAX_BACKENDS] = {0};
+    const int64_t t_split_loop = trace ? ggml_time_us() : 0;
+    static const bool trace_l2 = getenv("GGML_SCHED_TRACE_L2") != nullptr;
+    auto sched_trace_copy = [&](struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
+        const int64_t t_c = trace_l2 ? ggml_time_us() : 0;
+        ggml_backend_sched_copy_input(sched, split, input);
+        if (trace_l2) {
+            fprintf(stderr, "[copy] %-12s -> %-8s | %-44s | %9zu B | %7.1f us\n",
+                    input->buffer && input->buffer->buft ? ggml_backend_buft_name(input->buffer->buft) : "null",
+                    ggml_backend_name(sched->backends[split->backend_id]),
+                    input->name, ggml_nbytes(input), (double) (ggml_time_us() - t_c));
+        }
+    };
+
+    int64_t t_sync_done = t_split_loop;
+    int64_t us_sync_g = 0, us_copy_g = 0, us_submit_g = 0;
+    int64_t us_backend_g[GGML_SCHED_MAX_BACKENDS] = {0};
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
@@ -2230,13 +2260,19 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
         }
+        if (trace) {
+            const int64_t t_now = ggml_time_us();
+            trace_us_sync += t_now - t_sync_done;
+            us_sync_g     += t_now - t_sync_done;
+            t_sync_done = t_now;
+        }
 
         // copy the input tensors to the split backend
         // the weights in host memory are copied last, so that the copy callback can read the other inputs of the split
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (!ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                ggml_backend_sched_copy_input(sched, split, input);
+                sched_trace_copy(split, input);
             }
         }
         // after the copies above, which may read host memory reused by the copies of the next split
@@ -2245,12 +2281,27 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
-                ggml_backend_sched_copy_input(sched, split, input);
+                sched_trace_copy(split, input);
             }
         }
 
         if (!sched->callback_eval) {
+            if (trace) {
+                const int64_t t_now = ggml_time_us();
+                trace_us_copy += t_now - t_sync_done;
+                us_copy_g     += t_now - t_sync_done;
+                t_sync_done = t_now;
+            }
             enum ggml_status ec = ggml_backend_graph_compute_async(split_backend, &split->graph);
+            if (trace) {
+                const int64_t t_now = ggml_time_us();
+                trace_us_submit += t_now - t_sync_done;
+                us_submit_g     += t_now - t_sync_done;
+                us_backend_g[split_backend_id] += t_now - t_sync_done;
+                trace_us_backend[split_backend_id] += t_now - t_sync_done;
+                trace_n_backend[split_backend_id]++;
+                t_sync_done = t_now;
+            }
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
@@ -2294,6 +2345,24 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+    }
+
+    if (trace) {
+        trace_calls++;
+        const int64_t t_end = ggml_time_us();
+        trace_us_total += t_end - t_split_loop;
+        if (trace_calls % 20 == 0) {
+            fprintf(stderr, "[sched-trace] graphs = %lld, last splits = %d | sync = %.2f ms | copies = %.2f ms | submit = %.2f ms | total = %.2f ms (%.2f ms/graph) [gpu: %.2f ms, cpu: %.2f ms]\n",
+                    (long long) trace_calls, sched->n_splits,
+                    trace_us_sync/1000.0, trace_us_copy/1000.0, trace_us_submit/1000.0,
+                    trace_us_total/1000.0, trace_us_total/1000.0/trace_calls,
+                    trace_us_backend[0]/1000.0, trace_us_backend[1]/1000.0);
+        }
+        if (t_end - t_split_loop > 5000) {
+            fprintf(stderr, "[sched-trace] big graph: splits = %d | sync = %.2f | copies = %.2f | submit = %.2f | total = %.2f ms [gpu: %.2f, cpu: %.2f]\n",
+                    sched->n_splits, us_sync_g/1000.0, us_copy_g/1000.0, us_submit_g/1000.0,
+                    (t_end - t_split_loop)/1000.0, us_backend_g[0]/1000.0, us_backend_g[1]/1000.0);
+        }
     }
 
     return GGML_STATUS_SUCCESS;

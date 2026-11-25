@@ -426,6 +426,14 @@ struct common_params_speculative {
 
         return needs_rs_seq ? draft.n_max : 0u;
     }
+
+    // true if the target context only ever processes verify batches with more than one token,
+    // so the MoE cache would never be used and must not be allocated (see common.cpp)
+    bool disables_moe_cache() const {
+        return std::any_of(types.begin(), types.end(), [](auto t) {
+            return t == COMMON_SPECULATIVE_TYPE_DRAFT_MTP;
+        });
+    }
 };
 
 struct common_params_diffusion {
@@ -1290,6 +1298,21 @@ const char * const LLM_KV_SPLIT_TENSORS_COUNT = "split.tensors.count";
 //
 
 const char * const LLM_FFN_EXPS_REGEX = "\\.ffn_(up|down|gate|gate_up)_(ch|)exps";
+
+// the MoE router (gating) weights of the layers whose experts are kept in the host/CPU memory.
+// when the experts of a layer are computed on the CPU, keeping its router on the host as well lets the CPU
+// run the whole MoE subgraph (router -> argsort/top-k -> softmax -> experts -> weighted sum) in one split,
+// which removes one GPU->CPU round trip per layer (~0.1 ms/layer on this machine).
+//
+// measured on the reference machine (28 CPU layers + MTP): 30.6 t/s vs 31.6 t/s with the router on the GPU,
+// i.e. slightly slower - the saved copy is cancelled by the extra CPU time of the 9 small router ops.
+// therefore this is off by default: set LLAMA_MOE_CPU_ROUTER=1 to enable it
+const char * const LLM_FFN_ROUTER_REGEX = "\\.ffn_gate_inp\\.weight";
+
+inline bool llm_moe_cpu_router_enabled() {
+    const char * env = getenv("LLAMA_MOE_CPU_ROUTER");
+    return env != nullptr && strcmp(env, "0") != 0;
+}
 
 const char * const LLM_FFN_DENSE_REGEX = "\\.ffn_(up|down|gate)\\.";
 
