@@ -1347,8 +1347,9 @@ struct ggml_backend_vk_context {
     // queue with a timeline signal; slot reuse waits that signal, so the CPU memcpy
     // of copy i overlaps the DMA of copy i-1 instead of every copy syncing the device.
     // the slots live in host-visible system memory, so they cost no VRAM.
-    vk_buffer upload_staging[2];
-    uint64_t upload_staging_value[2] {};
+    static constexpr uint32_t upload_staging_slots = 2;
+    vk_buffer upload_staging[upload_staging_slots];
+    uint64_t upload_staging_value[upload_staging_slots] {};
     uint32_t upload_staging_idx {};
     size_t   upload_staging_size {};
 

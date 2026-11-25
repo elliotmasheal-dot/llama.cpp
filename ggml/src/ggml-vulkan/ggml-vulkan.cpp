@@ -14444,7 +14444,7 @@ static bool ggml_backend_vk_upload_staging_async(ggml_backend_vk_context * ctx, 
     // (re)allocate the slots: they must hold the largest copy seen so far. both slots
     // are dropped and reallocated together, so growth waits for every pending DMA.
     if (ctx->upload_staging[0] == nullptr || (ctx->upload_staging_size < size)) {
-        for (uint32_t s = 0; s < 2; s++) {
+        for (uint32_t s = 0; s < ggml_backend_vk_context::upload_staging_slots; s++) {
             if (ctx->upload_staging[s] != nullptr && ctx->upload_staging_value[s] > 0) {
                 const vk::SemaphoreWaitInfo wi{ {}, 1, &ctx->transfer_semaphore.s, &ctx->upload_staging_value[s] };
                 VK_CHECK(ctx->device->device.waitSemaphores(wi, UINT64_MAX), "upload staging grow waitForSemaphores", ctx->device);
@@ -14458,7 +14458,13 @@ static bool ggml_backend_vk_upload_staging_async(ggml_backend_vk_context * ctx, 
         ctx->upload_staging_size = size;
     }
 
-    const uint32_t slot = ctx->upload_staging_idx++ % 2;
+    const uint32_t slot = ctx->upload_staging_idx++ % ggml_backend_vk_context::upload_staging_slots;
+
+    // diagnostic only (GGML_VK_UPLOAD_TRACE): split the upload cost into wait/memcpy/submit
+    static const bool upload_trace = getenv("GGML_VK_UPLOAD_TRACE") != nullptr;
+    static int64_t us_wait = 0, us_memcpy = 0, us_submit = 0, us_total = 0, n_bytes_tr = 0, n_tr = 0;
+    const int64_t t0 = upload_trace ? ggml_time_us() : 0;
+    int64_t t1 = t0;
 
     // wait until the DMA that previously used this slot has completed
     if (ctx->upload_staging_value[slot] > 0) {
@@ -14469,7 +14475,9 @@ static bool ggml_backend_vk_upload_staging_async(ggml_backend_vk_context * ctx, 
 
     // the DMA of this copy is recorded after the memcpy, so the data is in the slot
     // before the queue can execute the copy
+    if (upload_trace) { t1 = ggml_time_us(); us_wait += t1 - t0; }
     memcpy(ctx->upload_staging[slot]->ptr, data, size);
+    if (upload_trace) { const int64_t t2 = ggml_time_us(); us_memcpy += t2 - t1; t1 = t2; }
 
     GGML_ASSERT(cpy_ctx->s != nullptr);
     cpy_ctx->s->buffer->buf.copyBuffer(ctx->upload_staging[slot]->buffer, dst->buffer,
@@ -14481,6 +14489,18 @@ static bool ggml_backend_vk_upload_staging_async(ggml_backend_vk_context * ctx, 
         return false;
     }
     ctx->upload_staging_value[slot] = ctx->transfer_semaphore.value;
+
+    if (upload_trace) {
+        const int64_t t3 = ggml_time_us();
+        us_submit += t3 - t1;
+        us_total  += t3 - t0;
+        n_bytes_tr += (int64_t) size;
+        if (++n_tr % 16 == 0) {
+            fprintf(stderr, "[upload-trace] n = %lld | wait = %.2f ms | memcpy = %.2f ms | submit = %.2f ms | total = %.2f ms | %.2f GB/s memcpy, %.2f GB/s total\n",
+                    (long long) n_tr, us_wait/1000.0, us_memcpy/1000.0, us_submit/1000.0, us_total/1000.0,
+                    n_bytes_tr/1e9 / (us_memcpy/1e6), n_bytes_tr/1e9 / (us_total/1e6));
+        }
+    }
 
     return true;
 }

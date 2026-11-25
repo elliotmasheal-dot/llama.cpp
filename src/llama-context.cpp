@@ -634,6 +634,17 @@ llama_context::~llama_context() {
     // wait for any pending asynchronous copies into the output buffers before they are freed
     synchronize();
 
+    // free the host weight copy slot buffers (the scheduler must not reference them anymore)
+    for (auto & kv : weight_copy_pools) {
+        if (kv.second.buffer != nullptr) {
+            ggml_backend_buffer_free(kv.second.buffer);
+        }
+        if (kv.second.ctx != nullptr) {
+            ggml_free(kv.second.ctx);
+        }
+    }
+    weight_copy_pools.clear();
+
     // when training, ggml_opt allocates extra buffers through the scheduler, so the sizes no longer match the expectation
     if (!model.no_alloc() && !opt_ctx) {
         for (size_t i = 0; i < backend_ptrs.size(); ++i) {
@@ -774,6 +785,7 @@ void llama_context::sched_new(const sched_params & params) {
             backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload));
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    ggml_backend_sched_set_alloc_copy_callback(sched.get(), sched_alloc_weight_copy_cb, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     sched_params_cur = params;
@@ -3122,6 +3134,101 @@ ggml_status llama_context::graph_compute(
     // fprintf(stderr, "splits: %d\n", ggml_backend_sched_get_n_splits(sched));
 
     return status;
+}
+
+ggml_tensor * llama_context::sched_alloc_weight_copy_cb(ggml_backend_t backend, ggml_tensor * src, int slot, void * user_data) {
+    auto * lctx = static_cast<llama_context *>(user_data);
+    return lctx->sched_alloc_weight_copy(backend, src, slot);
+}
+
+// the scheduler asks for the destination tensors of the host weight copies (the
+// expert weights on CPU that must be uploaded to the split backend before each
+// MoE split). return pre-allocated slot buffers from a dedicated device buffer so
+// that the upload of one split can proceed while the compute of the earlier
+// splits is still reading the other slots: the three expert copies of a layer
+// (gate, up, down) rotate over three slots, so each copy only waits for the
+// compute that read the same slot one layer earlier, not for the copy right
+// before it. ggml-alloc leaves tensors with data set alone, so these do not
+// consume scheduler compute buffer space.
+ggml_tensor * llama_context::sched_alloc_weight_copy(ggml_backend_t backend, ggml_tensor * src, int slot) {
+    using pool_t = weight_copy_pool;
+    if (slot < 0 || slot >= pool_t::n_slots || src->view_src != NULL) {
+        return nullptr;
+    }
+
+    const char * backend_name = ggml_backend_name(backend);
+
+    // the slot stride must hold every host weight tensor of the model: the copy
+    // tensors are created once and the scheduler caches their pointers for later
+    // graphs, so the pool cannot grow after the first allocation
+    size_t stride = ggml_nbytes(src);
+    for (const auto & kv : model.tensors_by_name) {
+        const ggml_tensor * t = kv.second;
+        if (kv.first.find("_exps") == std::string::npos) {
+            continue;
+        }
+        if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) ||
+            ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        stride = std::max(stride, ggml_nbytes(t));
+    }
+    stride = GGML_PAD(stride, 64*1024);
+
+    auto it = weight_copy_pools.find(backend_name);
+    if (it == weight_copy_pools.end()) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+        if (buft == nullptr) {
+            return nullptr;
+        }
+
+        pool_t p;
+        ggml_init_params params = {
+            /* .mem_size   = */ 64*ggml_tensor_overhead() + 4096,
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        p.ctx = ggml_init(params);
+        if (p.ctx == nullptr) {
+            return nullptr;
+        }
+        p.buffer = ggml_backend_buft_alloc_buffer(buft, stride*pool_t::n_slots);
+        if (p.buffer == nullptr) {
+            LLAMA_LOG_WARN("%s: failed to allocate weight copy slots (%zu bytes x %d), falling back to scheduler allocation\n",
+                    __func__, stride, pool_t::n_slots);
+            ggml_free(p.ctx);
+            return nullptr;
+        }
+        p.slot_stride = stride;
+        weight_copy_bytes += stride*pool_t::n_slots;
+        LLAMA_LOG_INFO("%s: weight copy slots on %s: %.1f MiB x %d (total %.1f MiB)\n",
+                __func__, backend_name, stride/(1024.0*1024.0), pool_t::n_slots, weight_copy_bytes/(1024.0*1024.0));
+        it = weight_copy_pools.emplace(backend_name, std::move(p)).first;
+    }
+    pool_t & pool = it->second;
+
+    char layout[256];
+    snprintf(layout, sizeof(layout), "%s|%" PRId64 "x%" PRId64 "x%" PRId64 "x%" PRId64,
+            ggml_type_name(src->type), src->ne[0], src->ne[1], src->ne[2], src->ne[3]);
+    char key[512];
+    snprintf(key, sizeof(key), "%s|%d", layout, slot);
+
+    auto it2 = pool.tensors.find(key);
+    if (it2 == pool.tensors.end()) {
+        if (ggml_nbytes(src) > pool.slot_stride) {
+            return nullptr;
+        }
+        ggml_tensor * t = ggml_new_tensor(pool.ctx, src->type, ggml_n_dims(src), src->ne);
+        if (t == nullptr) {
+            return nullptr;
+        }
+        ggml_format_name(t, "weight_copy%d#%s", slot, src->name);
+        ggml_backend_tensor_alloc(pool.buffer, t,
+                (uint8_t *) ggml_backend_buffer_get_base(pool.buffer) + slot*pool.slot_stride);
+        it2 = pool.tensors.emplace(key, t).first;
+    }
+
+    return it2->second;
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

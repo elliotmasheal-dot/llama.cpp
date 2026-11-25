@@ -340,6 +340,12 @@ extern "C" {
     // `dst` is the copy of `src` in the split
     // `graph` is the compute graph of the split
     typedef bool (*ggml_backend_sched_copy_callback)(ggml_backend_t backend, const struct ggml_tensor * src, struct ggml_tensor * dst, struct ggml_cgraph * graph, void * user_data);
+    // optionally called when the scheduler needs a destination tensor for an input copy of a host weight.
+    // the returned tensor must be pre-allocated (data set) - the scheduler will use it instead of allocating one,
+    // and `slot` (cycling over 0..GGML_SCHED_MAX_COPIES-2, one value per copy) lets the application rotate over a
+    // few destination buffers so that the copies of consecutive splits overlap with the compute that still reads
+    // the previous buffer. return NULL to let the scheduler allocate normally.
+    typedef struct ggml_tensor * (*ggml_backend_sched_alloc_copy_callback)(ggml_backend_t backend, struct ggml_tensor * src, int slot, void * user_data);
 
     // Callback when the buffers reserved for a graph are not sufficient and have to be reserved again
     // it happens on the graph allocation path and costs a synchronization of the backends
@@ -389,6 +395,9 @@ extern "C" {
 
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
+
+    // Set a callback to provide pre-allocated destination tensors for host weight input copies
+    GGML_API void                 ggml_backend_sched_set_alloc_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_alloc_copy_callback callback, void * user_data);
 
     // Set a callback to be called when the compute buffers of a graph are being reallocated
     GGML_API void                 ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data);

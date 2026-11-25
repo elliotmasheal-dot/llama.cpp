@@ -1179,6 +1179,8 @@ struct ggml_backend_sched_split {
     struct ggml_tensor ** inputs;
     int n_inputs;
     int inputs_capacity;
+    // ping-pong slot of the host weight copies of this split (-1 = none), see callback_alloc_copy
+    int weight_slot;
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1222,6 +1224,14 @@ struct ggml_backend_sched {
     // synchronization (pipeline parallelism, or host-weight uploads with
     // GGML_SCHED_EVENTS); decided per graph by split_graph, see there
     bool use_events;
+    // host weight copy destinations rotate over GGML_SCHED_MAX_COPIES-1
+    // application-provided slot buffers (one per split, cyclically), with events
+    // 1..N-1 tracking the last compute that read each slot: a copy only waits for
+    // the split that used the same slot N-1 splits ago. every split records
+    // exactly one event: the slot event for weight splits, event 0 otherwise, and
+    // last_ev_slot tracks which one holds the most recent compute
+    bool pingpong_weight_copies;
+    int last_ev_slot[GGML_SCHED_MAX_BACKENDS];
     struct ggml_tensor ** graph_inputs;
     int n_graph_inputs;
     int graph_inputs_capacity;
@@ -1233,6 +1243,9 @@ struct ggml_backend_sched {
 
     ggml_backend_sched_copy_callback callback_copy;
     void * callback_copy_user_data;
+
+    ggml_backend_sched_alloc_copy_callback callback_alloc_copy;
+    void * callback_alloc_copy_user_data;
 
     ggml_backend_sched_realloc_callback callback_realloc;
     void * callback_realloc_user_data;
@@ -1494,6 +1507,12 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t);
 // behavior (events only with pipeline parallelism).
 static const bool sched_events_enabled = getenv("GGML_SCHED_EVENTS") == nullptr || atoi(getenv("GGML_SCHED_EVENTS")) != 0;
 
+// ping-pong the destination buffers of host weight copies across splits (via
+// callback_alloc_copy), so that the copy of split j does not have to wait for
+// the compute of split j-1 to finish reading the same buffer. requires
+// GGML_SCHED_EVENTS. GGML_SCHED_PINGPONG=0 disables.
+static const bool sched_pingpong_enabled = getenv("GGML_SCHED_PINGPONG") == nullptr || atoi(getenv("GGML_SCHED_PINGPONG")) != 0;
+
 void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgraph * graph) {
     // reset splits
     sched->n_splits = 0;
@@ -1740,6 +1759,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         split->i_start = 0;
         split->n_inputs = 0;
+        split->weight_slot = -1;
+        // alternates over the splits that copy host weights, see pingpong_weight_copies
+        int weight_slot_next = 0;
         int cur_backend_id = split->backend_id;
         bool split_has_nodes = false;
         for (; i < graph->n_nodes; i++) {
@@ -1791,6 +1813,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                 split->backend_id = node_backend_id;
                 split->i_start = i;
                 split->n_inputs = 0;
+                split->weight_slot = -1;
                 cur_backend_id = node_backend_id;
             }
             split_has_nodes = true;
@@ -1810,15 +1833,28 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                     // create a copy of the input in the split's backend
                     if (tensor_id_copy(src_id, cur_backend_id, 0) == NULL) {
                         ggml_backend_t backend = sched->backends[cur_backend_id];
-                        for (int c = 0; c < sched->n_copies; c++) {
-                            struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
-                            ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
-                            if (sched->n_copies > 1) {
-                                ggml_set_input(tensor_copy);
-                                ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                        struct ggml_tensor * pooled = NULL;
+                        if (sched->pingpong_weight_copies && ggml_backend_sched_is_host_weight(src) && sched->callback_alloc_copy != NULL) {
+                            if (split->weight_slot < 0) {
+                                split->weight_slot = weight_slot_next++ % (GGML_SCHED_MAX_COPIES - 1);
                             }
-                            tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
-                            SET_CAUSE(tensor_copy, "4.cpy");
+                            pooled = sched->callback_alloc_copy(backend, src, split->weight_slot, sched->callback_alloc_copy_user_data);
+                        }
+                        if (pooled != NULL) {
+                            // pre-allocated by the application (ping-pong slot); ggml-alloc skips tensors with data set
+                            tensor_id_copy(src_id, cur_backend_id, 0) = pooled;
+                            SET_CAUSE(pooled, "4.cpy.pool");
+                        } else {
+                            for (int c = 0; c < sched->n_copies; c++) {
+                                struct ggml_tensor * tensor_copy = ggml_dup_tensor_layout(sched->ctx, src);
+                                ggml_format_name(tensor_copy, "%s#%s#%d", ggml_backend_name(backend), src->name, c);
+                                if (sched->n_copies > 1) {
+                                    ggml_set_input(tensor_copy);
+                                    ggml_set_output(tensor_copy); // prevent ggml-alloc from overwriting the tensor
+                                }
+                                tensor_id_copy(src_id, cur_backend_id, c) = tensor_copy;
+                                SET_CAUSE(tensor_copy, "4.cpy");
+                            }
                         }
                         int n_inputs = split->n_inputs++;
                         if (n_inputs >= split->inputs_capacity) {
@@ -2131,11 +2167,28 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
         ggml_backend_buffer_is_host(t->buffer);
 }
 
+// with ping-pong weight copies, a host weight copy goes to a slot-specific buffer
+// and only needs to wait for the last split that used the same slot (N-1 splits
+// ago); everything else waits for the general last-compute event. the most recent
+// compute is recorded on whichever event its split used (slot event for weight
+// splits, event 0 otherwise), which last_ev_slot tracks
+static int ggml_backend_sched_last_event_slot(const struct ggml_backend_sched * sched, int backend_id) {
+    return sched->pingpong_weight_copies ? sched->last_ev_slot[backend_id] : sched->cur_copy;
+}
+
+static int ggml_backend_sched_copy_event_slot(const struct ggml_backend_sched * sched, const struct ggml_backend_sched_split * split, const struct ggml_tensor * input) {
+    if (sched->pingpong_weight_copies && split->weight_slot >= 0 && ggml_backend_sched_is_host_weight(input)) {
+        return 1 + split->weight_slot;
+    }
+    return ggml_backend_sched_last_event_slot(sched, split->backend_id);
+}
+
 static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggml_backend_sched_split * split, struct ggml_tensor * input) {
     const int split_backend_id = split->backend_id;
     ggml_backend_t split_backend = sched->backends[split_backend_id];
     ggml_backend_t input_backend = ggml_backend_sched_get_tensor_backend(sched, input);
     struct ggml_tensor * input_cpy = tensor_copy(input, split_backend_id, sched->cur_copy);
+    const int ev_slot = ggml_backend_sched_copy_event_slot(sched, split, input);
 
     // read before the previous split, wait for the copy only
     if (split == &sched->splits[sched->prefetch_split]) {
@@ -2149,8 +2202,8 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 
     if (input->flags & GGML_TENSOR_FLAG_INPUT) {
         // inputs from the user must be copied immediately to prevent the user overwriting the data before the copy is done
-        if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+        if (sched->use_events && sched->events[split_backend_id][ev_slot] != NULL) {
+            ggml_backend_event_synchronize(sched->events[split_backend_id][ev_slot]);
         } else {
             ggml_backend_synchronize(split_backend);
         }
@@ -2166,9 +2219,13 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // split_graph) the event wait below provides the same ordering device-side
     // without blocking the host, and was validated bit-identical on PPL.
     // do not remove this sync without instrumented proof.
-    if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
-        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][sched->cur_copy]);
-    } else {
+    // PROBE ONLY (GGML_SCHED_NO_WAR_WAIT): skip the WAR wait to measure the
+    // overlap ceiling. it drops the ordering the copies depend on, so results are
+    // invalid with it enabled - never use it outside a throughput probe.
+    static const bool no_war_wait = getenv("GGML_SCHED_NO_WAR_WAIT") != nullptr;
+    if (!no_war_wait && sched->use_events && sched->events[split_backend_id][ev_slot] != NULL) {
+        ggml_backend_event_wait(split_backend, sched->events[split_backend_id][ev_slot]);
+    } else if (!no_war_wait) {
         ggml_backend_synchronize(split_backend);
     }
 
@@ -2181,8 +2238,8 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
     // TODO: add public function to facilitate this, since applications do not have direct access to the backend interface
     if (!split_backend->iface.cpy_tensor_async || !split_backend->iface.cpy_tensor_async(input_backend, split_backend, input, input_cpy)) {
         ggml_backend_synchronize(input_backend);
-        if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            ggml_backend_event_synchronize(sched->events[split_backend_id][sched->cur_copy]);
+        if (sched->use_events && sched->events[split_backend_id][ev_slot] != NULL) {
+            ggml_backend_event_synchronize(sched->events[split_backend_id][ev_slot]);
         } else {
             ggml_backend_synchronize(split_backend);
         }
@@ -2290,8 +2347,9 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
         if (split->n_inputs == 0 && prev_backend_id >= 0 && prev_backend_id != split_backend_id) {
-            if (sched->use_events && sched->events[prev_backend_id][sched->cur_copy] != NULL) {
-                ggml_backend_event_synchronize(sched->events[prev_backend_id][sched->cur_copy]);
+            const int prev_ev_slot = ggml_backend_sched_last_event_slot(sched, prev_backend_id);
+            if (sched->use_events && sched->events[prev_backend_id][prev_ev_slot] != NULL) {
+                ggml_backend_event_synchronize(sched->events[prev_backend_id][prev_ev_slot]);
             } else {
                 ggml_backend_synchronize(sched->backends[prev_backend_id]);
             }
@@ -2375,9 +2433,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             }
         }
 
-        // record the event of this split
-        if (sched->use_events && sched->events[split_backend_id][sched->cur_copy] != NULL) {
-            ggml_backend_event_record(sched->events[split_backend_id][sched->cur_copy], split_backend);
+        // record the event of this split. with ping-pong weight copies a weight
+        // split records only its slot event (the next weight copy with the same
+        // slot waits for it) and everything else records event 0. exactly one
+        // record per split: each record flushes the transfer queue and submits
+        // the compute queue
+        if (sched->use_events) {
+            int ev_slot = sched->cur_copy;
+            if (sched->pingpong_weight_copies && split->weight_slot >= 0) {
+                ev_slot = 1 + split->weight_slot;
+            }
+            if (sched->events[split_backend_id][ev_slot] != NULL) {
+                ggml_backend_event_record(sched->events[split_backend_id][ev_slot], split_backend);
+                sched->last_ev_slot[split_backend_id] = ev_slot;
+            }
         }
 
         prev_backend_id = split_backend_id;
@@ -2429,6 +2498,12 @@ ggml_backend_sched_t ggml_backend_sched_new(
 
     sched->n_backends = n_backends;
     sched->n_copies = parallel ? GGML_SCHED_MAX_COPIES : 1;
+    // host weight copies can rotate over several slot buffers even without
+    // pipeline parallelism (n_copies stays 1, so the copies are not multiplied)
+    sched->pingpong_weight_copies = sched_events_enabled && sched_pingpong_enabled && sched->n_copies == 1;
+    for (int b = 0; b < GGML_SCHED_MAX_BACKENDS; b++) {
+        sched->last_ev_slot[b] = 0;
+    }
 
     // initialize hash table
     // FIXME: needs to be size*2 to account for leafs (do it in graph_split instead)
@@ -2473,7 +2548,10 @@ ggml_backend_sched_t ggml_backend_sched_new(
         GGML_ASSERT(ggml_backend_supports_buft(backends[b], sched->bufts[b]));
 
         if (sched->n_copies > 1 || sched_events_enabled) {
-            for (int c = 0; c < sched->n_copies; c++) {
+            // event 0 is the general last-compute marker; with ping-pong weight
+            // copies, events 1..N-1 track the last compute that read each slot
+            const int n_events = sched->pingpong_weight_copies ? GGML_SCHED_MAX_COPIES : sched->n_copies;
+            for (int c = 0; c < n_events; c++) {
                 sched->events[b][c] = ggml_backend_event_new(backends[b]->device);
             }
         }
@@ -2492,7 +2570,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
         return;
     }
     for (int b = 0; b < sched->n_backends; b++) {
-        for (int c = 0; c < sched->n_copies; c++) {
+        for (int c = 0; c < GGML_SCHED_MAX_COPIES; c++) {
             ggml_backend_event_free(sched->events[b][c]);
         }
         ggml_backend_event_free(sched->prefetch_events[b]);
@@ -2625,6 +2703,12 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_alloc_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_alloc_copy_callback callback, void * user_data) {
+    GGML_ASSERT(sched);
+    sched->callback_alloc_copy = callback;
+    sched->callback_alloc_copy_user_data = user_data;
 }
 
 void ggml_backend_sched_set_realloc_callback(ggml_backend_sched_t sched, ggml_backend_sched_realloc_callback callback, void * user_data) {
