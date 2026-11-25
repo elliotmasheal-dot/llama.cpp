@@ -1,5 +1,8 @@
 // micro-benchmark: CPU MUL_MAT_ID at decode shapes, DRAM-resident weights.
-// usage: bench_mmid [n_threads] [MB_total] [batch]
+// usage: bench_mmid [n_threads] [MB_total] [batch] [pinned]
+//   pinned=1: all tokens select the SAME 8 experts (measures duplicate-dequant
+//   cost at fixed bytes); pinned=0: random selection per pass (decode-like,
+//   4 tokens x 8 slots spread over ~30 distinct experts)
 // measures the deployed-path rate (allocator + wrapper + TLB + DRAM),
 // to compare against test-quantize-perf's L2-resident kernel ceiling.
 #include "ggml.h"
@@ -19,6 +22,7 @@ int main(int argc, char ** argv) {
     const int  nth    = argc > 1 ? atoi(argv[1]) : 8;
     const int  mb_tot = argc > 2 ? atoi(argv[2]) : 800;   // simulated model size
     const int  batch  = argc > 3 ? atoi(argv[3]) : 4;     // tokens per pass
+    const int  pinned = argc > 4 ? atoi(argv[4]) : 0;    // 1: same 8 experts every token/pass
     const int  n_exp  = 256;
     const int  n_used = 8;
     const int64_t K = 2048, R = 512;   // gate-shaped expert: [K, R, n_exp]
@@ -66,7 +70,7 @@ int main(int argc, char ** argv) {
         for (int b = 0; b < batch; b++) {
             for (int e = 0; e < n_used; e++) {
                 seed = seed * 1103515245u + 12345u;
-                idf[b * n_used + e] = (int) ((seed >> 16) % n_exp);
+                idf[b * n_used + e] = pinned ? e : (int) ((seed >> 16) % n_exp);
             }
         }
     }
@@ -89,25 +93,39 @@ int main(int argc, char ** argv) {
 
     const int iters = 30;
     double t_best = 1e9;
+    double bytes_best = 0.0;
     for (int it = 0; it < iters; it++) {
         // rotate the expert selection every pass so reads are DRAM-cold
         int32_t * idf = (int32_t *) ids->data;
         unsigned seed = (unsigned) (it * 7919 + 3);
+        uint8_t seen[256] = {0};
+        int distinct = 0;
         for (int b = 0; b < batch; b++) {
             for (int e = 0; e < n_used; e++) {
-                seed = seed * 1103515245u + 12345u;
-                idf[b * n_used + e] = (int) ((seed >> 16) % n_exp);
+                int pick;
+                if (pinned) {
+                    pick = e;
+                } else {
+                    seed = seed * 1103515245u + 12345u;
+                    pick = (int) ((seed >> 16) % n_exp);
+                }
+                idf[b * n_used + e] = pick;
+                if (!seen[pick]) { seen[pick] = 1; distinct++; }
             }
         }
         const double t0 = now_sec();
         ggml_graph_compute(gf, &plan);
         const double dt = now_sec() - t0;
-        if (dt < t_best) t_best = dt;
+        if (dt < t_best) {
+            t_best = dt;
+            bytes_best = (double) distinct * expert_bytes;
+        }
     }
 
-    const double bytes_per_pass = (double) n_used * expert_bytes;   // 8 experts read
-    fprintf(stderr, "threads=%d batch=%d pass_time=%.3f ms  expert_reads=%.1f MB/pass  rate=%.2f GB/s (weights only)\n",
-            nth, batch, t_best * 1e3, bytes_per_pass / 1e6, bytes_per_pass / t_best / 1e9);
+    // NOTE: the weight bytes actually read are distinct x expert_bytes
+    // (4 tokens x 8 slots land on ~30 distinct experts, not 8)
+    fprintf(stderr, "threads=%d batch=%d pinned=%d pass_time=%.3f ms  distinct=%d expert_reads=%.1f MB/pass  rate=%.2f GB/s (weights only)\n",
+            nth, batch, pinned, t_best * 1e3, (int) (bytes_best / expert_bytes), bytes_best / 1e6, bytes_best / t_best / 1e9);
 
     // per-pass over 30 layers equivalent: report ms/layer too
     fprintf(stderr, "per-layer (8 experts, %d rows, K=%lld): %.3f ms\n", R, (long long) K, t_best * 1e3);

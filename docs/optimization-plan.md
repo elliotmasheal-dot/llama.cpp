@@ -38,8 +38,8 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 ## 2. 性能模型（读数前先看）
 
 - 每层专家 ≈375 MiB（IQ4_XS）/ 486 MiB（Q4_K_XL）。`-ncmoe` 每 -1（一层上 GPU）≈ **+0.3–0.5 t/s**（MTP 实测 28 层 CPU→13 层 GPU 共 +7），显存溢出后断崖。
-- **decode 是内核速率受限，不是内存带宽受限（R6 修正，推翻 R1 判断）**：MUL_MAT_ID 占 CPU 时间 95%；t=1/4/8 扩展 6.75×（排除串行）、纯 CPU 隔离复现（排除 Vulkan 干扰）；IQ3_S/IQ4_XS gemv 单核仅 ~1.4 GB/s（8 核聚合 ~10 GB/s），DDR5 带宽余量 6× 用不到。Q4_K/Q5_K 内核快 ~1.8-2× → 换 Q4_K_XL 文件 TG 31 → 37.5 零代码。vec_dot 逐 (行,token) 对反量化：cne1>1 的 token 重复付费（batch 4 ≈ +50% vs batch 1，L3 缓存缓解）。
-- decode 每轮（Q4_K_XL@30+MTP，R6 实测 ~95 ms）：CPU 专家 matmul ~33 ms、GPU↔CPU 握手 ~23 ms（30 层 × 全设备同步读回；GPU 注意力等待 ~8 ms 是物理下限）、logits head **~7.5 ms**（Q8_0 540 MB × 3 pass @ 215 GB/s 跑满带宽——XL 配置的代价，Q4H 变体压到 ~3.6 ms）、MTP draft host 侧 ~2.8 ms/pass（ctx_dft 独立 scheduler）、GPU 计算 ~6 ms。VK 节点录制仅 ~0.2 ms/图（融合已覆盖，非瓶颈）。
+- **decode 的 CPU 专家 matmul 字节账（R6 复核，`llama-bench-mmid` pinned 实验定案）**：MTP verify 每层的 4 token × 8 选择落在 ~28 个**不同**专家上（优惠券收集），每层实际读 ~58 MB（不是 8×1.9 MB）；30 层 ≈ **1.74 GB/round**。Q4_K/Q5_K 路径聚合带宽 ~45–50 GB/s ≈ 贴近带宽墙（batch=1 实测 51.4，random batch=4 实测 44.7 GB/s）→ **Q4_K_XL 是带宽受限**；IQ3_S/IQ4_XS 内核每字节反量化贵 ~2×，聚合仅 ~22 GB/s → **IQ4_XS 是内核速率受限**（这就是换文件 +6 t/s 的机制）。批化 dot（重复专家 cne1>1）的实测奖品仅 ~5%（pinned 25.6 vs random 44.7 GB/s，真实 decode 共享对子只占 4/32）——**勿做**。t=1/4/8 扩展 6.75× 与两种模型都相容。
+- decode 每轮（Q4_K_XL@30+MTP，R6 实测 ~95 ms）：CPU 专家 matmul ~33 ms（带宽受限，见上）、GPU↔CPU 握手 ~23 ms（30 层 × 全设备同步读回；GPU 注意力等待 ~8 ms 是物理下限）、logits head **~7.5 ms**（Q8_0 540 MB × 3 pass @ 215 GB/s 跑满带宽——XL 配置的代价，Q4H 变体压到 ~3.6 ms）、MTP draft host 侧 ~2.8 ms/pass（ctx_dft 独立 scheduler）、GPU 计算 ~6 ms。VK 节点录制仅 ~0.2 ms/图（融合已覆盖，非瓶颈；偶发慢值是 WDDM 驱动锁与在飞 GPU 工作的争用，与 GPU 执行重叠）。
 - 乒乓明细（L2 trace，含 trace 本身 ~40-100 µs 虚增）：`attn_post_norm` 16 KB ≈600 µs（含等 GPU 本层 ~200 µs + WDDM submit/fence ~350 µs）、`ffn_moe_topk` ~110 µs、`ffn_moe_down` 回传 ~25 µs（异步 ring，无同步）。
 - PP 每 pass 上传 ~10–17 GiB 专家（大 ubatch 下 256 专家全命中）。裸 H2D DMA 13.2 GB/s；应用内 ~4.4 GB/s（并发 compute 时的实际上限，见 R5）。**R5 之后 PP 是 compute-bound**：单 pass ≈3.0 s = ~5.0 TFLOPS（FP16 峰值 7.2 的 69%），上传 2.27 s 已完全被隐藏（上传字节 +46% 只慢 3%）。
 - 带宽探针 `tools/bw/vk_bw.exe`：H2D 13.2 / memcpy page→BAR 14.8 / BAR→page 0.2 GB/s（不可用）；dGPU 的 host-visible 堆在系统内存上，staging **零显存成本**。
@@ -125,10 +125,11 @@ build/bin/llama-bench.exe -m <model> -p 2048 -n 0 -r 1 -b 2048 -ub 2048 \
 
 ## 7. 下一步
 
-1. **TG（去 50）**：现状 37.5（Q4_K_XL 口径，短prompt；Q4H 变体 39-40 已搁置）。轮内预算 ~93 ms：CPU matmul ~33 + 握手 ~23 + head ~7.5 + draft ~11.8 + GPU ~6 + 杂项。可行阶梯：
-   a. **CPU batch-dot 内核**（算子级，最大单项，微基准已定量）：`llama-bench-mmid`（R6 新增）实测 batch=1 48.4 / batch=2 28.6 / **batch=4 13.8 GB/s** —— 速率随 token 数崩塌，根因是 vec_dot 逐 (行,token) 对重复反量化（纯计算受限，带宽可达 48+）。目标：cne1>1 时一次反量化点多 token，0.342 → ~0.12-0.15 ms/调用（**2.6-2.8×，CPU 33 → ~13 ms，TG +7-10**）。必须 bit-exact/双门验证。注意 stock 的 int8 maddubs 路径对 cne1=1 已近优，批化只在 cne1≥2 赚 —— 但 decode 的 32 个 (token,expert) 选择落在 ~28 个不同专家上，cne1≥2 的对子只有 ~14%，**正确做法是按"同一专家的 token 组"批化**（重复专家才走批路径），加上寄存器级 dot。
-   b. **draft host 侧 ~2.8 ms/pass**：实测 vk graph_compute 录制与 GPU 执行重叠（WDDM 驱动锁争用），减少提交实测中性已回退；根治要并进主图调度，手术大。
-   c. **握手削减**：attn_post_norm 的 ~350 µs WDDM submit+fence 可试 host-visible 直写（免 staging memcpy）与 GPU 侧 router 合并输出；物理下限 ~200 µs/层。
+1. **TG（去 50）**：现状 37.5（Q4_K_XL 口径，短prompt；Q4H 变体 39-40 已搁置）。轮内预算 ~93 ms：CPU matmul ~33（**带宽受限**，1.74 GB/round @ ~50 GB/s）+ 握手 ~23 + head ~7.5 + draft ~11.8 + GPU ~6 + 杂项。可行阶梯（批内核已由 pinned 实验否决，勿做）：
+   a. **CPU 层减字节**（−8~12 ms）：CPU 层专家重量化到 Q3_K/IQ3_S（GPU 层保持 Q4_K，head 不动）——`llama-quantize --tensor-type` 按层 pattern 现在可用（`89576cb70`）；字节 −25%，质量由 PPL 门判定（用户裁决 head 不可动，body 的量化取舍需用户点头）。
+   b. **握手削减**（−5~8 ms）：attn_post_norm 的 ~350 µs WDDM submit+fence 可试 host-visible 直写（免 staging memcpy）与 GPU 侧 router 合并输出；物理下限 ~200 µs/层。
+   c. **draft host 侧 ~2.8 ms/pass**：录制与 GPU 执行重叠（WDDM 锁争用），减提交实测中性已回退；根治要并进主图调度，手术大。
+   d. **iGPU 层块专家**（颠覆性，TG 版）：给 680M 分 8-10 个 CPU 层的专家（UMA 零上传），DDR5 共享带宽下 CPU+iGPU 合计 ~55-60 GB/s → −6~8 ms；旧 tg 10.1 失败是三设备逐层握手，需按"层块"划分规避。
 2. **PP 已到设计上限**：探针（跳过 WAR 等待）678 vs 实测 674 → 上传/同步已不是瓶颈，PP 700+ 只能从 compute 拿。当前有效算力 ~5.0 TFLOPS（峰值 69%），热点是 `MUL_MAT_ID` 的 MMQ 路径（`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1，比普通 MUL_MAT 的 4 差一档）。可行方向：为 RDNA2/32 KB shmem 调 `m/l_warptile_mmqid_int`、或做 MUL_MAT_ID 专用 tile —— 每个变体都必须过 PPL。
 3. **两卡专家并行**（算法级，唯一能超线性提升 PP 的路）：每层 MoE 的 256 专家按行分给 dGPU/iGPU 并行算再求和；iGPU 是 UMA，专家权重可直接读 RAM（零上传）。需要图/scheduler 层支持 MUL_MAT_ID 行切分，风险高；对 TG 的旧失败（tg 10.1）是三设备握手延迟，若做需按"层块"划分而非逐层。
 4. **混合量化**：CPU 层 Q4_K（已由 Q4_K_XL 文件等效达成）/ 更低 bpw 变体；head 可再探 q4_0/q3（PPL 判定）。
