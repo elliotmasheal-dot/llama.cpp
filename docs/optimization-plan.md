@@ -51,6 +51,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 - decode 每轮（Q4_K_XL@30+MTP，R6 实测 ~95 ms）：CPU 专家 matmul ~33 ms（带宽受限，见上）、GPU↔CPU 握手 ~23 ms（30 层 × 全设备同步读回；GPU 注意力等待 ~8 ms 是物理下限）、logits head **~7.5 ms**（Q8_0 540 MB × 3 pass @ 215 GB/s 跑满带宽——XL 配置的代价，Q4H 变体压到 ~3.6 ms）、MTP draft host 侧 ~2.8 ms/pass（ctx_dft 独立 scheduler）、GPU 计算 ~6 ms。VK 节点录制仅 ~0.2 ms/图（融合已覆盖，非瓶颈；偶发慢值是 WDDM 驱动锁与在飞 GPU 工作的争用，与 GPU 执行重叠）。
 - 乒乓明细（L2 trace，含 trace 本身 ~40-100 µs 虚增）：`attn_post_norm` 16 KB ≈600 µs（含等 GPU 本层 ~200 µs + WDDM submit/fence ~350 µs）、`ffn_moe_topk` ~110 µs、`ffn_moe_down` 回传 ~25 µs（异步 ring，无同步）。
 - PP 每 pass 上传 ~10–17 GiB 专家（大 ubatch 下 256 专家全命中）。裸 H2D DMA 13.2 GB/s；应用内 ~4.4 GB/s（并发 compute 时的实际上限，见 R5）。**R5 之后 PP 是 compute-bound**：单 pass ≈3.0 s = ~5.0 TFLOPS（FP16 峰值 7.2 的 69%），上传 2.27 s 已完全被隐藏（上传字节 +46% 只慢 3%）。
+- **长 prompt PP 标度（R7，ncmoe 33 健康档实测）**：pass 数 = ⌈n_tokens / n_ubatch⌉，是纯算术切分不是物理约束。实测 `每 pass = C + A×KV位置`，C ≈ 0.73 s（固定成本：专家上传管线 + 非 attention 计算），A ≈ 0.6 ms/千位置：pp2048 650.5 / pp4096 469.5 / pp6144 366.8 / pp10000 259.2，拟合残差 <3%。即 10k 的 38.6 s 中 **~90% 是 attention 的 O(n²) 增长（模型数学本身），pass 数本身只贡献 ~9%**（5×0.73 s）；把 ubatch 提到 10k 换单 pass 的理论上限收益 ≤10%，还要 5× 的激活显存。ub 4096 实测与 2048 持平（238.1 vs 238.2）——固定成本早已被计算隐藏，摊薄已到头。
 - 带宽探针 `tools/bw/vk_bw.exe`：H2D 13.2 / memcpy page→BAR 14.8 / BAR→page 0.2 GB/s（不可用）；dGPU 的 host-visible 堆在系统内存上，staging **零显存成本**。
 
 ## 3. 各轮结果
@@ -94,6 +95,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 - R6：`-t 7`（给提交线程留核）无益：39.5/39.9 vs `-t 8` 40.6。
 - "缩 ubatch 腾显存换 GPU 层"：`-ub 512→32` 仅省 26 MiB，不够一层（375 MiB）。
 - **R7：大 ctx 下贴显存悬崖调 `-ncmoe`**：KV+compute 变大后悬崖位置上移（`-c 16384` 时 ncmoe 31 仍过载），过载不只掉速（PP 125→2.07× 差距）还可能触发 `ErrorDeviceLost` 驱动崩溃。每个 `-c` 档位都要重扫悬崖位置（见 §3 R7 与 §6 复现命令）。
+- **用户裁决（2026-11-26）：不做多卡专家切分/并行**。原 §7 的"两卡专家行切分"作废；§7.1b 的"iGPU 层块专家"同属多卡专家放置，一并冻结。单卡 dGPU + CPU 是本 fork 的既定边界。
 
 **已实现、env 门控、默认关闭**
 - CPU IQ4_XS 16×1 repack + AVX2 gemv（`LLAMA_MOE_CPU_REPACK=1`）：数值精确但 pp -32% / MTP -7%（带宽受限，换内核无用）。顺带抓掉 int16 累加溢出 bug——**kernel 改动必须 PPL/bit-exact 校验**。
@@ -157,9 +159,9 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
 
 1. **TG（去 50）**：现状 37.5（Q4_K_XL 口径，短prompt；Q4H/Q3CPU 变体已测负并否决——质量类改动双重罚，见 §4）。轮内预算 ~93 ms：CPU matmul ~33（**带宽受限**，1.74 GB/round @ ~50 GB/s，字节减不动）+ 握手 ~23（WDDM submit+fence ~350 µs/层是 RAW 物理成本，地板 ~15 ms）+ head ~7.5（head 字节不许动）+ draft ~11.8 + GPU ~6 + 杂项。**增量路径已尽，剩下的都是结构性手术**：
    a. **draft ctx 并进主图调度**（−4~6 ms）：draft pass ~5.9 ms 中 host 侧 ~2.8 ms 是 ctx_dft 独立 scheduler 的跨 context 往返；根治需把 MTP 头的 forward 并进主 scheduler（图类型/KV/采样链改造）。
-   b. **iGPU 层块专家**（−6~8 ms）：给 680M 分 8-10 个 CPU 层的专家（UMA 零上传）；注意瓶颈是 DDR5 **带宽共享**而非算力，iGPU 读 sysRAM 与 CPU 读同源，合计带宽 ~55-60 GB/s 封顶 → 省 6-8 ms 上限；旧 tg 10.1 失败是三设备逐层握手，必须按"层块"划分（前 N 层归 iGPU）规避。
+   b. ~~**iGPU 层块专家**~~（**冻结，2026-11-26 裁决**：同属多卡专家放置，见 §4）。
    c. 微项：S2 host-visible 直写（−1~2 ms）、`p_min` 早停调优（真实协议 −1~2 ms）、PP/tG 的 Q4_K MMQ tile（§7.2 顺带）。
 2. **PP 已到设计上限**：探针（跳过 WAR 等待）678 vs 实测 674 → 上传/同步已不是瓶颈，PP 700+ 只能从 compute 拿。当前有效算力 ~5.0 TFLOPS（峰值 69%），热点是 `MUL_MAT_ID` 的 MMQ 路径（`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1，比普通 MUL_MAT 的 4 差一档）。可行方向：为 RDNA2/32 KB shmem 调 `m/l_warptile_mmqid_int`、或做 MUL_MAT_ID 专用 tile —— 每个变体都必须过 PPL。
-3. **两卡专家并行**（算法级，唯一能超线性提升 PP 的路）：每层 MoE 的 256 专家按行分给 dGPU/iGPU 并行算再求和；iGPU 是 UMA，专家权重可直接读 RAM（零上传）。需要图/scheduler 层支持 MUL_MAT_ID 行切分，风险高；对 TG 的旧失败（tg 10.1）是三设备握手延迟，若做需按"层块"划分而非逐层。
+3. ~~**两卡专家并行**~~（**否决，2026-11-26 用户裁决**，理由与边界见 §4 反模式末条）。
 4. **混合量化**：CPU 层 Q4_K（已由 Q4_K_XL 文件等效达成）/ 更低 bpw 变体；head 可再探 q4_0/q3（PPL 判定）。
 5. **功耗测量**：LibreHardwareMonitor 或 CPU 占用代理（尚无数据）。
