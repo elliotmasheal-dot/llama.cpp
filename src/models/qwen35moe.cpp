@@ -684,7 +684,17 @@ llama_model_qwen35moe::graph_mtp::graph_mtp(const llm_graph_params & params)
     cur = build_norm(cur, head_norm_w, nullptr, LLM_NORM_RMS, -1);
 
     cb(cur, "h_nextn", -1);
-    res->t_h_nextn= cur;
+    // masked semantics: t_h_nextn must hold only the output rows - the extraction
+    // (llama-context "extract nextn embeddings") reads rows [0, n_outputs) when
+    // embeddings_nextn_masked is set, and get_embeddings_nextn_ith() resolves the
+    // batch row through output_ids. The dense tensor is only valid unmasked; a
+    // mixed-output batch would hand the extraction the wrong row (e.g. the fused
+    // catch-up's row 0 instead of the step-0). See qwen4exp::graph_mtp, which does
+    // the same via flat_out.
+    res->t_h_nextn = cparams.embeddings_nextn_masked ? ggml_get_rows(ctx0, cur, inp_out_ids) : cur;
+    if (cparams.embeddings_nextn_masked) {
+        ggml_build_forward_expand(gf, res->t_h_nextn);
+    }
 
     cur = ggml_get_rows(ctx0, cur, inp_out_ids);
     cb(cur, "mtp_shared_head_norm", -1);

@@ -1835,6 +1835,34 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     int32_t n_batch_tgt = 0;
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
+    // ---- fused catch-up: defer the verify-decode catch-up and fold it into the next round's
+    // first draft step, removing one ctx_dft round-trip per round. The fused batch is the
+    // graph-level mixed-output case (stashed rows output=false, only the step-0 row output=true)
+    // that exercises the crop path in the qwen4exp MTP graph which the eager flow never hits.
+    // per-seq state machine:
+    //   draft()  sets fuse_pend; process() consumes it, stashing the verify span. The h dev rows
+    //            of that decode stay valid until the next target decode, which only happens
+    //            after the fused batch has run, so the pairing can be resolved lazily.
+    //   accept() records the accepted count.
+    //   the next draft() builds one batch = the stashed accepted span + the step-0 row.
+    // anything that breaks the round invariant (a replay/ckpt round has no draft(), a new
+    // prompt begins, a second process() arrives first) falls back to the eager path unchanged.
+    struct fuse_row {
+        llama_token  id;
+        std::array<llama_pos, GGML_MROPE_SECTIONS> pos;
+        std::vector<float> embd;              // deep copy, empty for token rows
+        int32_t      k;                       // this row's index in the stashed target batch
+    };
+    struct fuse_stash {
+        std::vector<fuse_row> rows;           // the full verify span; rows[j] is target batch row i_beg + j
+        int32_t i_beg     = 0;                // the seq's first row in the stashed target batch
+        int32_t accepted  = -1;               // set by accept(); -1 = the round never accepted (e.g. ckpt restore)
+        bool    valid     = false;
+    };
+    std::vector<fuse_stash> fuse;             // [n_seq]
+    std::vector<bool>       fuse_pend;        // [n_seq] set by draft(), consumed by process()
+    int    fuse_mode = 1;                      // 0 = eager catch-up only, 1 = fused (default), 2 = fused + trace
+
     common_speculative_impl_draft_mtp(const common_params_speculative & params, uint32_t n_seq)
         : common_speculative_impl(COMMON_SPECULATIVE_TYPE_DRAFT_MTP, n_seq, params.draft.n_max)
         , params(params.draft)
@@ -1922,6 +1950,23 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             }
         }
         SPC_TRC("- target h rows on the device: %s\n", dev_rows ? "yes" : "no");
+
+        // the fused catch-up needs the dev-row pairings (all rows of a batch share one state
+        // input branch) and the plain single-head round structure
+        {
+            const char * env = getenv("LLAMA_SPEC_FUSE_CATCHUP");
+            if (env) {
+                fuse_mode = atoi(env);
+            }
+            if (!dev_rows) {
+                fuse_mode = 0;
+            }
+        }
+        fuse.assign(n_seq, {});
+        fuse_pend.assign(n_seq, false);
+        if (fuse_mode == 0) {
+            SPC_TRC("%s", "- fused catch-up disabled (LLAMA_SPEC_FUSE_CATCHUP=0)\n");
+        }
     }
 
     ~common_speculative_impl_draft_mtp() override {
@@ -1943,6 +1988,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
+        // a new prompt supersedes any deferred catch-up
+        if (seq_id >= 0 && seq_id < (llama_seq_id) n_seq) {
+            fuse[seq_id].valid = false;
+            fuse_pend[seq_id] = false;
+        }
+
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
 
@@ -2008,9 +2059,47 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 GGML_ASSERT(n_tokens <= n_batch_tgt && "the target batch exceeds the h_nextn device buffer");
                 for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
                     if (i_batch_beg[seq_id] >= 0) {
+                        // uploaded here for both paths: the eager row-0 pairing and the fused
+                        // stash (pending_h is only readable now, before accept() overwrites it)
                         llama_set_embeddings_nextn_rows(ctx_tgt, n_batch_tgt + seq_id, 1, pending_h[seq_id].data());
                     }
                 }
+            }
+
+            // per-seq: defer this verify span into the next round's first draft step?
+            std::vector<bool> defer_seq(n_seq, false);
+
+            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                if (i_batch_beg[seq_id] < 0) {
+                    continue;
+                }
+
+                if (fuse_mode > 0 && fuse_pend[seq_id]) {
+                    defer_seq[seq_id] = true;
+
+                    auto & fs = fuse[seq_id];
+                    fs.rows.clear();
+                    fs.i_beg    = i_batch_beg[seq_id];
+                    fs.accepted = -1;
+                    for (int32_t k = i_batch_beg[seq_id]; k <= i_batch_end[seq_id]; ++k) {
+                        const auto & t = batch_in.tokens[k];
+                        fuse_row fr;
+                        fr.id  = t.id;
+                        fr.pos = t.pos;
+                        if (t.embd.data != nullptr) {
+                            fr.embd.assign(t.embd.data, t.embd.data + t.embd.n_rows * t.embd.n_embd);
+                        }
+                        fr.k = k;
+                        fs.rows.push_back(std::move(fr));
+                    }
+                    fs.valid = true;
+                } else if (fuse[seq_id].valid) {
+                    // a stash that no draft() consumed (e.g. a ckpt/replay round rolled the
+                    // world back): superseded by the eager catch-up of this batch
+                    fuse[seq_id].valid = false;
+                }
+
+                fuse_pend[seq_id] = false;
             }
 
             const float * h_tgt = dev_rows ? nullptr : llama_get_embeddings_nextn(ctx_tgt);
@@ -2019,6 +2108,10 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 const auto & t = batch_in.tokens[k];
 
                 const llama_seq_id seq_id = t.seq_id;
+
+                if (defer_seq[seq_id]) {
+                    continue; // this sequence's catch-up is deferred into the next draft step
+                }
 
                 // vision tokens carry an embedding instead of an id
                 const int32_t idx = t.id != LLAMA_TOKEN_NULL
@@ -2040,24 +2133,27 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto * mem_dft = llama_get_memory(ctx_dft);
 
             bool ok = true;
-            for (int head = 0; head < n_mtp_layers; ++head) {
-                if (chain_heads) {
-                    // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
-                    for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
-                        if (i_batch_beg[seq_id] < 0) {
-                            continue;
+            if (batch.size() > 0) {
+                // an empty batch means every sequence deferred its catch-up
+                for (int head = 0; head < n_mtp_layers; ++head) {
+                    if (chain_heads) {
+                        // ref: https://github.com/ggml-org/llama.cpp/pull/24340/changes#r3413498544
+                        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+                            if (i_batch_beg[seq_id] < 0) {
+                                continue;
+                            }
+                            llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
                         }
-                        llama_memory_seq_rm(mem_dft, seq_id, batch_in.tokens[i_batch_beg[seq_id]].pos[0], -1);
+                        llama_set_nextn_layer_offset(ctx_dft, head);
                     }
-                    llama_set_nextn_layer_offset(ctx_dft, head);
-                }
 
-                const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
-                if (rc != 0) {
-                    SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
-                            head, (int) rc, (int) batch_in.tokens[0].pos[0]);
-                    ok = false;
-                    break;
+                    const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+                    if (rc != 0) {
+                        SPC_ERR("llama_process(ctx_dft) head=%d failed rc=%d (pos=%d)\n",
+                                head, (int) rc, (int) batch_in.tokens[0].pos[0]);
+                        ok = false;
+                        break;
+                    }
                 }
             }
 
@@ -2143,8 +2239,63 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 common_sampler_reset(smpls[seq_id].get());
             }
 
+            // fold the deferred catch-up of the last verification into this first step.
+            // invariant: the stash spans the verify batch [p .. p+n] (row 0 = the seq's first
+            // target batch row i_beg); the accepted prefix is rows [0..m]; the step-0 token
+            // sits at position p+m+1 and pairs with the h row of the verify row m, which is
+            // still in the target's h_nextn device buffer (no target decode has run since).
+            int32_t fuse_i_beg = 0;
+            int32_t fuse_m     = -1;
+            bool    fuse_ok    = false;
+            {
+                auto & fs = fuse[seq_id];
+                if (fs.valid) {
+                    fuse_ok = fs.accepted >= 0
+                        && (size_t) (fs.accepted + 1) <= fs.rows.size()
+                        && dp.pos0 == fs.rows.front().pos[0] + fs.accepted + 1;
+                    if (fuse_ok) {
+                        fuse_i_beg = fs.i_beg;
+                        fuse_m     = fs.accepted;
+
+                        // prepend the accepted span rows (output=false: KV only)
+                        for (int32_t j = 0; j <= fuse_m; ++j) {
+                            const auto & r = fs.rows[j];
+
+                            int32_t jdx = -1;
+                            if (r.embd.empty()) {
+                                jdx = batch.add(r.id, r.pos[0], seq_id, false);
+                            } else {
+                                llama_embd e = { r.embd.data(), 1, (size_t) r.embd.size() };
+                                jdx = batch.add_embd(e, r.pos.data(), seq_id, false);
+                            }
+
+                            // identical pairings to the eager catch-up: row 0 reads the pending
+                            // scratch row (uploaded at stash time), row j reads the dev row k-1
+                            batch.set_embd_state_row(jdx, r.k == fs.i_beg ? n_batch_tgt + seq_id : r.k - 1);
+                        }
+
+                        if (fuse_mode > 1) {
+                            SPC_INF("fused catch-up (mode %d): seq %d, %d rows + step-0 @ pos %d\n",
+                                    (int) fuse_mode, (int) seq_id, (int) (fuse_m + 1), (int) dp.pos0);
+                        }
+                    } else {
+                        // the world moved under the stash (ckpt/replay round, truncated prompt):
+                        // drop it, the plain step-0 below keeps the round correct
+                        SPC_TRC("seq %d: deferred catch-up dropped (accepted = %d, pos0 = %d, stash pos = %d)\n",
+                                (int) seq_id, (int) fs.accepted, (int) dp.pos0,
+                                (int) (fs.rows.empty() ? -1 : fs.rows.front().pos[0]));
+                    }
+                }
+                fs.valid = false; // consumed either way: a stash is never reused
+            }
+
             const int32_t idx = batch.add(dp.id_last, dp.pos0, seq_id, true);
-            batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            if (fuse_ok) {
+                // pairs with the h row of the verify row m, still on the device
+                batch.set_embd_state_row(idx, fuse_i_beg + fuse_m);
+            } else {
+                batch.set_embd_state(idx, { pending_h[seq_id].data(), 1, (size_t) n_embd });
+            }
 
             i_last[seq_id] = idx;
 
@@ -2270,6 +2421,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 continue;
             }
 
+            // the verification of this round is the next process() call: its catch-up is
+            // fused into the next round's first step (a failed draft still verifies one row)
+            if (fuse_mode > 0) {
+                fuse_pend[seq_id] = true;
+            }
+
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
@@ -2279,6 +2436,11 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        if (fuse[seq_id].valid) {
+            // consumed by the next draft(): the accepted prefix of the stashed verify span
+            fuse[seq_id].accepted = (int32_t) n_accepted;
         }
 
         const int32_t n_rows = verify_h_rows[seq_id];
