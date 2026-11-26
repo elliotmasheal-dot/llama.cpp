@@ -320,6 +320,9 @@ private:
     static ggml_tensor * sched_alloc_weight_copy_cb(ggml_backend_t backend, ggml_tensor * src, int slot, void * user_data);
     ggml_tensor * sched_alloc_weight_copy(ggml_backend_t backend, ggml_tensor * src, int slot);
 
+    // create the device-side shadow copies of the host MoE router weights, see llama_model::moe_router_dev
+    void init_moe_router_shadows();
+
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 

@@ -516,6 +516,10 @@ llama_context::llama_context(
 
         llama_set_abort_callback(this, params.abort_callback, params.abort_callback_data);
 
+        // device-side copies of the host MoE router weights, used by large-batch graphs
+        // (see llama_model::moe_router_dev and llama-graph.cpp build_moe_ffn)
+        init_moe_router_shadows();
+
         // graph outputs buffer
         {
             if (output_reserve(params.n_seq_max) < params.n_seq_max) {
@@ -3229,6 +3233,127 @@ ggml_tensor * llama_context::sched_alloc_weight_copy(ggml_backend_t backend, ggm
     }
 
     return it2->second;
+}
+
+// create the device-side shadow copies of the host MoE router weights (see llama_model::moe_router_dev).
+// the shadows are tiny (the router is n_embd x n_expert, a few MB per layer) and read-only, so they
+// are created once by the first context and shared with any later context of the same model.
+void llama_context::init_moe_router_shadows() {
+    if (!model.moe_router_dev.empty()) {
+        return; // another context already created them
+    }
+    if (model.no_alloc()) {
+        return; // measurement pass (memory fit): the tensors have dummy buffers and no data, nothing to shadow
+    }
+    const size_t n_layer = model.layers.size();
+    model.moe_router_dev.assign(n_layer, nullptr);
+
+    // 0 disables the device router: every batch uses the host monolith (the old env behavior)
+    static const int router_dev_min = [] {
+        const char * env = getenv("LLAMA_MOE_ROUTER_DEV_MIN");
+        return env ? atoi(env) : 64;
+    }();
+    if (router_dev_min <= 0) {
+        return;
+    }
+
+    // group the host-router layers by the backend that computes the rest of the layer
+    struct router_group {
+        size_t                      align = 1;   // tensor offset alignment of the group's buffer type
+        size_t                      bytes = 0;
+        std::vector<uint32_t>       layers;
+        std::vector<ggml_tensor *>  srcs; // the host router tensors, same order as layers
+    };
+    std::map<ggml_backend_t, router_group> groups;
+
+    for (uint32_t il = 0; il < n_layer; il++) {
+        const llama_layer & layer = model.layers[il];
+
+        const ggml_tensor * gate_inp = layer.ffn_gate_inp;
+        if (gate_inp == nullptr || gate_inp->buffer == nullptr || gate_inp->data == nullptr ||
+                !ggml_backend_buffer_is_host(gate_inp->buffer)) {
+            continue; // no router, or the router already lives on the device
+        }
+        if (layer.ffn_down_exps == nullptr || layer.ffn_down_exps->buffer == nullptr ||
+                !ggml_backend_buffer_is_host(layer.ffn_down_exps->buffer)) {
+            continue; // device experts run their router on the device anyway
+        }
+
+        // any weight of this layer that lives on a device tells us where the MoE gate runs
+        const ggml_tensor * ref = layer.attn_norm != nullptr ? layer.attn_norm : layer.ffn_norm;
+        if (ref == nullptr || ref->buffer == nullptr || ggml_backend_buffer_is_host(ref->buffer)) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ref->buffer));
+        ggml_backend_t backend = nullptr;
+        for (auto & b : backends) {
+            if (ggml_backend_get_device(b.get()) == dev) {
+                backend = b.get();
+                break;
+            }
+        }
+        if (backend == nullptr) {
+            continue;
+        }
+
+        auto & group = groups[backend];
+        if (group.align == 1) {
+            group.align = ggml_backend_buft_get_alignment(ggml_backend_get_default_buffer_type(backend));
+        }
+        group.bytes += (ggml_nbytes(gate_inp) + group.align - 1) & ~(group.align - 1);
+        group.layers.push_back(il);
+        group.srcs.push_back(const_cast<ggml_tensor *>(gate_inp));
+    }
+
+    if (groups.empty()) {
+        return;
+    }
+
+    size_t n_shadows = 0;
+    for (const auto & kv : groups) {
+        n_shadows += kv.second.layers.size();
+    }
+
+    // one ggml context for all shadow tensors, one device buffer per backend
+    {
+        ggml_init_params iparams = {
+            /* .mem_size   = */ 16*ggml_tensor_overhead()*uint64_t(n_shadows) + 4096,
+            /* .mem_buffer = */ nullptr,
+            /* .no_alloc   = */ true,
+        };
+        model.moe_router_dev_ctx = ggml_init(iparams);
+        GGML_ASSERT(model.moe_router_dev_ctx != nullptr && "failed to init the MoE router shadow context");
+    }
+
+    size_t total_bytes = 0;
+
+    for (auto & [backend, group] : groups) {
+        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+        ggml_backend_buffer_t buffer = ggml_backend_buft_alloc_buffer(buft, group.bytes);
+        if (buffer == nullptr) {
+            LLAMA_LOG_WARN("%s: failed to allocate %zu bytes of MoE router shadows on %s, keeping the host router for all batches\n",
+                    __func__, group.bytes, ggml_backend_name(backend));
+            continue;
+        }
+        model.moe_router_dev_buffers.push_back(buffer);
+
+        uint8_t * base = (uint8_t *) ggml_backend_buffer_get_base(buffer);
+        size_t offset = 0;
+        for (size_t j = 0; j < group.layers.size(); j++) {
+            const ggml_tensor * src = group.srcs[j];
+            ggml_tensor * dst = ggml_new_tensor(model.moe_router_dev_ctx, src->type, ggml_n_dims(src), src->ne);
+            ggml_format_name(dst, "moe_router_dev#%s", src->name);
+            ggml_backend_tensor_alloc(buffer, dst, base + offset);
+            ggml_backend_tensor_copy(src, dst);
+
+            model.moe_router_dev[group.layers[j]] = dst;
+            offset += (ggml_nbytes(src) + group.align - 1) & ~(group.align - 1);
+        }
+        total_bytes += group.bytes;
+    }
+
+    LLAMA_LOG_INFO("%s: MoE router shadows: %zu tensors, %.1f MiB on the devices (LLAMA_MOE_ROUTER_DEV_MIN = %d)\n",
+            __func__, n_shadows, total_bytes/1024.0/1024.0, router_dev_min);
 }
 
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {

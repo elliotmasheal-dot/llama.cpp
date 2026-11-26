@@ -158,6 +158,13 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     hp_n_ctx_train = llama_model_n_ctx_train(model);
     hp_n_expert    = llama_model_n_expert(model);
 
+    // the rotation slots for host-expert uploads are not part of any breakdown (they are allocated
+    // lazily at the first expert upload), so estimators read this instead and charge it themselves.
+    const int64_t max_exps_bytes = hp_n_expert > 0 ? llama_model_max_exps_tensor_bytes(model) : 0;
+    for (auto & r : ret) {
+        r.max_exps_bytes = max_exps_bytes;
+    }
+
     common_memory_breakdown_print(ctx);
 
     llama_free(ctx);
@@ -709,7 +716,18 @@ static void common_params_fit_impl(
         std::vector<int64_t> ret;
         ret.reserve(nd);
         for (size_t id = 0; id < nd; id++) {
-            ret.push_back(dmd_nl[id].mb.total());
+            int64_t mem = dmd_nl[id].mb.total();
+            // the weight-copy rotation slots (n_slots x the largest host "_exps" tensor) hold the expert
+            // uploads of layers whose experts stay in host memory while the device computes the rest of
+            // the layer. they are allocated lazily at the first expert upload, so the breakdown measured
+            // above does not include them. the layer search only runs for placements that keep experts in
+            // host memory, so every device that hosts layers of such a model needs the pool - under-
+            // reserving it lands on the WDDM paging cliff (measured: expert uploads collapse from
+            // ~4.4 GB/s to ~1.4 GB/s once the slots are paged out), over-reserving only costs headroom.
+            if (hp_nex > 0 && dmd_nl[id].max_exps_bytes > 0 && ngl_per_device[id].n_layer > 0) {
+                mem += 3 * dmd_nl[id].max_exps_bytes;
+            }
+            ret.push_back(mem);
         }
         return ret;
     };

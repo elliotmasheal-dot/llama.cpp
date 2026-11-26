@@ -1005,6 +1005,22 @@ struct llama_model {
     // for keeping track of associated LoRA adapters
     std::unordered_set<llama_adapter_lora *> loras;
 
+    // device-side shadow copies of the host MoE router weights (ffn_gate_inp), created
+    // lazily by the first llama_context (llama_context::init_moe_router_shadows). with
+    // LLAMA_MOE_CPU_ROUTER the router weights of the host-expert layers live in system
+    // memory so that decode can run the whole MoE subgraph in one host split, but the
+    // large prompt-processing graphs would also pay the host router/top-k time for it
+    // (measured ~15% of PP). the graph builder routes batches of at least
+    // LLAMA_MOE_ROUTER_DEV_MIN tokens through these copies instead, so prefill runs the
+    // router on the device while decode keeps the host monolith. indexed by layer id,
+    // null where not applicable (no router / router already on the device).
+    mutable std::vector<struct ggml_tensor *> moe_router_dev;
+
+    // the buffers and the ggml context backing moe_router_dev, owned by the model so the
+    // shadows outlive the context that created them (an MTP draft context shares them)
+    mutable std::vector<ggml_backend_buffer_t> moe_router_dev_buffers;
+    mutable struct ggml_context * moe_router_dev_ctx = nullptr;
+
     // which tensors can be prefetched - driven by TENSOR_READ_LAZY
     std::unordered_set<const ggml_tensor *> can_prefetch;
 

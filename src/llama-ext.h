@@ -104,12 +104,22 @@ struct llama_device_memory_data {
     int64_t total;
     int64_t free;
     llama_memory_breakdown_data mb;
+
+    // same value on every entry: the largest single "_exps" tensor of the model, 0 for dense models.
+    // the weight-copy rotation slots are sized from it (n_slots x this), see llama_model_max_exps_tensor_bytes.
+    int64_t max_exps_bytes = 0;
 };
 
 // TODO: convert to C-style data structure
 using llama_memory_breakdown = std::map<ggml_backend_buffer_type_t, llama_memory_breakdown_data>;
 
 LLAMA_API int32_t llama_model_n_expert (const struct llama_model * model);
+
+// the size in bytes of the largest single "_exps" tensor of the model. the weight-copy
+// rotation slots that llama_context::sched_alloc_weight_copy provides on every backend
+// that computes MoE layers over host experts are sized from it (n_slots * this size),
+// so memory estimators must charge it on devices that keep such layers.
+LLAMA_API int64_t llama_model_max_exps_tensor_bytes(const struct llama_model * model);
 LLAMA_API int32_t llama_model_n_devices(const struct llama_model * model);
 
 LLAMA_API ggml_backend_dev_t llama_model_get_device(const struct llama_model * model, int i);

@@ -135,6 +135,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | `LLAMA_MOE_CACHE_MAX_BATCH` | 32 | moe-cache 批量门限 |
 | `LLAMA_MOE_CACHE_WITH_MTP` | 0 | 1 = MTP 下保留 moe cache（R7 实测纯负，留 env 仅防重试） |
 | `LLAMA_MOE_CPU_REPACK` / `_PLAIN` / `_ROUTER` | 0 | §4 的实验路径（`_ROUTER=1` 见 §1 长prompt/TG 优先配置，R7 复测短 ctx 无代价） |
+| `LLAMA_MOE_ROUTER_DEV_MIN` | 64 | ≥此 token 数的图走设备侧 router 影子副本（`_ROUTER=1` 时 PP 免 CPU 路由税）；`0` = 全部走 host 单片（旧行为） |
 | `LLAMA_SPEC_FUSE_CATCHUP` | 1 | MTP catch-up 融合：0=eager 对照，1=fused（默认，+2.6% TG），2=fused+trace；见 §7.1a 图级重做记录 |
 
 ## 6. 复现
@@ -152,7 +153,7 @@ build/bin/llama-bench.exe -m <model> -p 10000 -n 0 -r 1 -b 2048 -ub 2048 \
   -ngl 99 -ncmoe 30,31,33 -dev Vulkan1 -t 8 -fa on -ctk q8_0 -ctv q8_0 -o md  # 悬崖定位
 build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none \
   -st -c 16384 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 3 \
-  -ub 2048 --temp 0 --top-k 1 -seed 1234 -n 256 -f prompt-10k.txt            # 10k 全链路
+  -ub 2048 --temp 0 --top-k 1 --seed 1234 -n 256 -f prompt-10k.txt           # 10k 全链路
 # （环境变量 LLAMA_MOE_CPU_ROUTER=1 时 TG 27.9 / PP 201，不设时 TG 20.3 / PP 238）
 ```
 

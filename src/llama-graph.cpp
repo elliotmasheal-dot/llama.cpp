@@ -2363,16 +2363,35 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     // the CPU twice (the 2D tensor for the router and the 3D view for the experts)
     const bool host_experts =
         down_exps != nullptr && down_exps->buffer != nullptr && ggml_backend_buffer_is_host(down_exps->buffer);
-    const bool host_router =
+    bool host_router =
         host_experts && probs_in == nullptr && gate_inp != nullptr && gate_inp->buffer != nullptr &&
         ggml_backend_buffer_is_host(gate_inp->buffer);
+
+    // large-batch graphs (prompt processing) run the router on the device through the shadow
+    // copies of the host router weights (llama_model::moe_router_dev, created when
+    // LLAMA_MOE_CPU_ROUTER moves the routers of the host-expert layers into system memory).
+    // the host monolith is a decode win - one host split for the whole MoE subgraph - but at
+    // large ubatches it costs the CPU router/top-k time on every layer (measured ~15% of PP),
+    // while the device path never needs the ids back on the host (the whole expert set is
+    // uploaded anyway, see LLAMA_MOE_ALL_USED_MIN). small batches keep the host monolith.
+    // LLAMA_MOE_ROUTER_DEV_MIN = 0 disables the device path (the old env-only behavior).
+    static const int64_t router_dev_min = [] {
+        const char * env = getenv("LLAMA_MOE_ROUTER_DEV_MIN");
+        return env ? (int64_t) atoi(env) : 64;
+    }();
+    ggml_tensor * gate_inp_eff = gate_inp;
+    if (host_router && router_dev_min > 0 && n_tokens >= router_dev_min &&
+            il >= 0 && size_t(il) < model.moe_router_dev.size() && model.moe_router_dev[il] != nullptr) {
+        gate_inp_eff = model.moe_router_dev[il];
+        host_router  = false;
+    }
 
     if (host_router) {
         cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
     }
 
     if (probs_in == nullptr) {
-        logits = build_lora_mm(gate_inp, cur); // [n_expert, 1, n_tokens] for a host router, [n_expert, n_tokens] otherwise
+        logits = build_lora_mm(gate_inp_eff, cur); // [n_expert, 1, n_tokens] for a host router, [n_expert, n_tokens] otherwise
         if (host_router) {
             // a contiguous matmul result, so this is a free view back to 2D
             logits = ggml_reshape_2d(ctx0, logits, n_expert, n_tokens);

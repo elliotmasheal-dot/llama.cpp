@@ -1319,6 +1319,16 @@ struct cmd_params_instance {
         cparams.op_offload      = !no_op_offload;
         cparams.swa_full        = false;
 
+        // test_prompt feeds batches in the legacy "all tokens output" mode, which reserves
+        // a logits buffer of n_batch x n_vocab rows - 1.2 GiB at n_batch 2048 for this vocab.
+        // no real workload (cli/server/speculative) requests more than a handful of output
+        // rows, and the phantom reserve pushes the small-VRAM MoE placements deep over the
+        // WDDM budget: expert uploads then thrash and the measured pp numbers collapse
+        // (measured pp2048 -c 16384 -ncmoe 33: 102 t/s with the full reserve vs ~550 with
+        // one output row). keep exactly one output row so bench measures the placements
+        // the real workloads actually see.
+        cparams.n_outputs_max_per_seq = 1;
+
         return cparams;
     }
 };
@@ -2175,17 +2185,28 @@ static bool test_prompt(llama_context * ctx, int n_prompt, int n_batch, int n_th
     const llama_vocab * vocab   = llama_model_get_vocab(model);
     const int32_t       n_vocab = llama_vocab_n_tokens(vocab);
 
-    std::vector<llama_token> tokens(n_batch);
+    // with -d/--n-depth the KV cache already holds n_depth tokens of sequence 0 when the
+    // measured prompt runs, so the positions must continue from the memory state
+    // (the depth fill uses this same function, and a fresh context starts at pos = 0)
+    llama_pos pos = llama_memory_seq_pos_max(llama_get_memory(ctx), 0) + 1;
 
     int n_processed = 0;
 
     while (n_processed < n_prompt) {
-        int n_tokens = std::min(n_prompt - n_processed, n_batch);
-        tokens[0]    = n_processed == 0 && llama_vocab_get_add_bos(vocab) ? llama_vocab_bos(vocab) : std::rand() % n_vocab;
-        for (int i = 1; i < n_tokens; i++) {
-            tokens[i] = std::rand() % n_vocab;
+        const int n_tokens = std::min(n_prompt - n_processed, n_batch);
+
+        // only the last token of the batch produces logits, like every real workload
+        // (cli/server/speculative) - a legacy "all tokens output" batch would reserve a
+        // logits buffer of n_batch x n_vocab rows and change the memory placement under
+        // test (see to_llama_cparams)
+        common_batch batch(ctx);
+        for (int i = 0; i < n_tokens; i++) {
+            llama_token token = n_processed == 0 && i == 0 && llama_vocab_get_add_bos(vocab) && pos == 0
+                ? llama_vocab_bos(vocab)
+                : std::rand() % n_vocab;
+            batch.add(token, pos + n_processed + i, 0, i == n_tokens - 1);
         }
-        common_batch batch = common_batch_get_one(ctx, tokens.data(), n_tokens);
+
         int res = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
         if (res != 0) {
             fprintf(stderr, "%s: failed to decode prompt batch, res = %d\n", __func__, res);

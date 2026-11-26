@@ -1276,6 +1276,14 @@ llama_model::~llama_model() {
     for (auto * lora : loras) {
         delete lora;
     }
+    for (auto & buffer : moe_router_dev_buffers) {
+        ggml_backend_buffer_free(buffer);
+    }
+    moe_router_dev_buffers.clear();
+    if (moe_router_dev_ctx != nullptr) {
+        ggml_free(moe_router_dev_ctx);
+        moe_router_dev_ctx = nullptr;
+    }
 }
 
 void llama_model_base::load_stats(llama_model_loader & ml) {
@@ -3811,6 +3819,21 @@ const std::vector<std::pair<std::string, ggml_tensor *>> & llama_internal_get_te
 
 int32_t llama_model_n_expert(const struct llama_model * model) {
     return model->hparams.n_expert;
+}
+
+int64_t llama_model_max_exps_tensor_bytes(const struct llama_model * model) {
+    int64_t ret = 0;
+    for (const auto & kv : model->tensors_by_name) {
+        if (kv.first.find("_exps") == std::string::npos) {
+            continue;
+        }
+        const ggml_tensor * t = kv.second;
+        if (t == nullptr) {
+            continue;
+        }
+        ret = std::max(ret, int64_t(ggml_nbytes(t)));
+    }
+    return ret;
 }
 
 int32_t llama_model_n_devices(const struct llama_model * model) {
