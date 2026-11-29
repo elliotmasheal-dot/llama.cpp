@@ -1327,6 +1327,14 @@ struct cmd_params_instance {
         // (measured pp2048 -c 16384 -ncmoe 33: 102 t/s with the full reserve vs ~550 with
         // one output row). keep exactly one output row so bench measures the placements
         // the real workloads actually see.
+        // n_outputs_max drives the worst-case reserve in llama_context::sched_reserve
+        // (n_outputs_pp = min(n_ubatch, n_outputs_max)); setting only the per-seq cap is
+        // not enough: with n_outputs_max = 0 it still defaults to n_batch and reserves a
+        // 1.2 GiB logits tensor. llama-cli/server already set it from the output limits.
+        // embeddings output every token, so they keep the full reserve.
+        if (!embeddings) {
+            cparams.n_outputs_max = 1;
+        }
         cparams.n_outputs_max_per_seq = 1;
 
         return cparams;

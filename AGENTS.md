@@ -1,0 +1,61 @@
+# AGENTS.md
+
+This file provides guidance to AI Agent when working with code in this repository. 
+
+- 用户偶尔也会不明白自己的实际需求，因此要深入分析用户问题背后隐藏的最深刻的需求并以此为目标。
+- 始终以**第一性原理**思考和解决问题。
+
+## What this is
+
+VulkanLlama is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp), trimmed to a focused goal: a universal MoE inference runtime for small-VRAM devices, optimized algorithmically (expert placement/caching, CPU/GPU split, quantized KV, speculative decoding) instead of by adding hardware. Non-goals (removed on purpose): dense/non-MoE architectures, and every GPU backend except Vulkan (no CUDA/HIP/Metal/SYCL). The only backends are **CPU** (always built) and **Vulkan** (`-DGGML_VULKAN=ON`).
+
+Two documents record the performance work and are essential context before touching runtime code:
+- `docs/baseline.md` — measured baseline (Qwen3.6 35B A3B on the reference machine), benchmark methodology, and the perplexity quality gate.
+- `docs/optimization-plan.md` — the implemented/rejected/rejected-with-reasons optimization list (written in Chinese). Read §6 "已知反模式" (anti-patterns) before proposing config or optimization changes: e.g. `-cmoe` + `-ncmoe` together, `--moe-cache-mib` with MTP, `-t 16`, mmap-loaded experts are all measured to be harmful.
+
+Core project principles (from `docs/GOAL.md`): small VRAM first; algorithmic optimization over hardware upgrades; simplicity over feature breadth; **measure** — no performance claim without a benchmark behind it.
+
+## Build
+
+Requires CMake 3.14+, C++17, and for Vulkan: the Vulkan SDK + `glslc`. The reference toolchain on this machine is Clang + Ninja on Windows.
+
+```sh
+cmake -B build -DGGML_VULKAN=ON
+cmake --build build --config Release
+```
+
+Binaries land in `build/bin` (single-config) or `build/bin/Release` (multi-config). CPU-only build: same commands without `-DGGML_VULKAN=ON`.
+
+## Tests and benchmarks
+
+```sh
+ctest --test-dir build                                      # unit tests (tests/CMakeLists.txt)
+python scripts/bench/bench_moe.py                           # full benchmark matrix (~20 min)
+python scripts/bench/bench_moe.py --quick --only bench,ppl  # fast sanity run while iterating
+python scripts/bench/bench_moe.py --only ncmoe              # sweep expert placement (-ncmoe)
+python scripts/bench/bench_moe.py --update-baseline         # accept new numbers as reference
+```
+
+`scripts/bench/bench_moe.py` is the single source of truth for performance claims: it runs `llama-bench` placements, MoE-cache and MTP variants via `llama-cli`, and perplexity via `llama-perplexity`, writing `results.json`/`results.md`/per-run logs to `build/bench-results/<timestamp>/`. It compares against `scripts/bench/baseline.json` by stable config label (see `scripts/bench/README.md` for adding variants).
+
+**Quality gate**: perplexity on the frozen corpus `scripts/bench/ppl-corpus.txt` must stay within 0.5% of baseline (1.0% for the CPU-only run); `--strict` turns a failure into exit 1. A speedup that moves PPL is not progress.
+
+**Lessons encoded in the plan docs** — kernel-class changes must be validated with PPL or bit-exact checks (a "runs fine, no slower" result once hid a silent int16-accumulator overflow that PPL caught); experimental kernels/features are env-gated and default-off so default behavior stays comparable to baseline.
+
+Useful flags for measurement and debugging (all env-gated, zero overhead when unset):
+- `LLAMA_MOE_CPU_REPACK=1` / `LLAMA_MOE_CPU_PLAIN=1` / `LLAMA_MOE_CPU_ROUTER=1` — experimental CPU expert paths (measured neutral/negative; see plan §2/§4)
+- `LLAMA_EXPERT_TRACE=1` — expert upload/copy stats in `sched_copy_experts`
+- `GGML_SCHED_TRACE=1` (+`L2`) — per-graph scheduler sync/copy/submit timings, per-copy tensor detail
+- `GGML_CPU_PERF_LOGGER=1`, `GGML_CPU_MOE_TRACE=1`, `GGML_VK_PERF_LOGGER=1` — per-op CPU/Vulkan timings
+
+## Architecture
+
+Standard llama.cpp layout, with the fork's work concentrated in the MoE/runtime paths:
+
+- `ggml/` — tensor library. `ggml/src/ggml-cpu/` (CPU backend; `repack.cpp/h` holds the repack framework with fork-added `block_iq4_xsx16`), `ggml/src/ggml-vulkan/` (Vulkan shaders + host). `ggml/src/ggml-backend.cpp` implements the backend scheduler whose copy/split decisions dominate small-VRAM performance.
+- `src/` — model runtime (`llama-model.cpp`, `llama-graph.cpp`, `llama-context.cpp`, `llama-model-loader.cpp`, …). Fork-specific: `llama-moe-cache.cpp/h` (device-side expert cache), `sched_copy_experts` in `llama-context.cpp` (expert upload path), MoE tensor overrides and 3D-view reshapes in `llama-graph.cpp`, buffer-placement overrides in `llama-model-loader.cpp`.
+- `common/` — CLI params (`common.cpp/h`, `arg.cpp`). Fork params: `-cmoe`/`--cpu-moe` (all experts on CPU), `-ncmoe`/`--n-cpu-moe N` (all but N layers' experts on CPU — the dominant performance knob), `--moe-cache-mib`, `--moe-cache-cpu-share`, `--spec-type draft-mtp` (MTP head from the model file, no draft model). `common_params_speculative::disables_moe_cache()` auto-disables the MoE cache when MTP is active.
+- `tools/` — user-facing binaries: `cli/`, `server/`, `bench/`, `perplexity/`, `mtmd/` (vision via mmproj), plus fork tools like `bw/` (standalone Vulkan copy-bandwidth probe, independent of ggml).
+- `scripts/bench/` — the benchmark harness and frozen quality corpus.
+
+Performance model to keep in mind (from the measured plan): each MoE layer's experts are ~375 MiB; each layer moved onto the GPU (`-ncmoe` lower) is worth ~1.2–1.5 t/s until the 8 GB device overflows and throughput collapses. Decode with host experts is CPU-expert-matmul-bound and memory-bandwidth-limited; the scheduler's per-layer GPU→CPU ping-pong is the second-largest cost.
