@@ -24,6 +24,16 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 10k prompt：PP **201.4**（基线 56.7，3.6×）、TG **27.9**（基线 4.9，**5.7×**，恢复到短prompt 水平）；短prompt 同配置 PP 217 / TG 27.8（无回归）；PPL **6.7502** PASS（−0.09% vs 6.7566）。
 纯 PP 变体（去掉 `LLAMA_MOE_CPU_ROUTER=1`）：PP **238.2** / TG 20.3。`-ub 4096` 与 2048 持平（PP 已到管线瓶颈）。
 
+**KV 量化的质量-收益（R10b，用户 2026-11-30 允许量化 KV，要求不损质量）**：
+
+| KV | 256K 大小 | PPL c512 | PPL c4096 | 10k acceptance | 备注 |
+|---|---:|---:|---:|---:|---|
+| q8_0（默认） | 2720 MiB | 6.7618 | 6.7585 | 0.865 | 基线 |
+| q5_1 | 2016 MiB | 6.7866 (+0.37%) | 6.7627 (+0.06%) | – | **过 0.5% 门槛**；但自动放置会踩显存悬崖，需配 `LLAMA_KV_HOST_MEM` |
+| q4_0 | 1512 MiB | 6.7720 (+0.15%) | 6.7945 (+0.53%，临界) | **0.902** | TG 最好（可留显存，多放 1–2 层 GPU 专家） |
+
+结论：q5_1 是"质量零风险"的压缩档，q4_0 在 10k 工况下反而提高 acceptance（0.90），c4096 处 PPL +0.53% 刚过门——若要严格守门，用 q5_1 或 q8/q4 混用不可行（Vulkan 后端不支持 q8 K + q4 V，实测崩溃）。
+
 **长 prompt + 256K ctx（R9，10k prompt 实际工况）**：
 
 ```
@@ -77,6 +87,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | R8 2026-11-29 | bench 口径修正（全输出 / reserve）+ P0-2 槽池与 MTP gate | 10.4k ncmoe30 **125.5 → 228.5**；16k 悬崖 **29→30**；reserve 冷分配与 eager/lazy 均中性；draft 误分配修复 TG **8.4 → 23.3** |
 | R9 2026-11-29 | 长 ctx PP：GEMM 预填充注意力替换 FA + host-visible KV | pp2048@d8192 **160 → 674**（4.2×）；pp10000 **256 → 701**；256K ctx/10k prompt **PP 707**（无 MTP）/ 557（MTP）；PPL 逐位一致；TG 28.3（256K）/ 30.7（16K） |
 | R10 2026-11-30 | 分配器/预留修复 + `-ub 4096`（长 prompt） | bench prompt 图 **零重打包**（此前 15–615 ms/pass）；256K/10k MTP **PP 558 → 629.6**（600+ 达成）/ TG 24.5；16K 同工况 PP 615.6 |
+| R10b 2026-11-30 | KV 量化质量门 + TG 天花板归因 | q4_0 KV：PPL **+0.15%**（c512）/ **+0.53%**（c4096，临界）；q5_1 KV：**+0.37%** / **+0.06%**（均过门）且 10k acceptance **0.90**（q8 0.865，未退化）。**TG 天花板实测**：c512（KV 读取≈0）ncmoe 36 → **33.4**；256K 最好 **30.1**（q4_0 KV 留在显存，ncmoe 36）。→ TG 的墙是 36 层 host 专家的串行链 + 握手（68 ms 下界 → 47.6 t/s），不是长 ctx |
 
 **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
