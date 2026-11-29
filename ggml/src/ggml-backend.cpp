@@ -2731,7 +2731,11 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     if (getenv("GGML_SCHED_ALLOC_TRACE")) {
         int n_copies = 0;
         for (int i = 0; i < sched->graph.n_nodes; ++i) {
-            if (strchr(sched->graph.nodes[i]->name, '#') != nullptr) {
+            const char * nm = sched->graph.nodes[i]->name;
+            if (strchr(nm, '#') != nullptr) {
+                if (n_copies < 6) {
+                    fprintf(stderr, "[alloc-trace]   copy node: %s\n", nm);
+                }
                 ++n_copies;
             }
         }

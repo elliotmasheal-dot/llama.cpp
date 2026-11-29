@@ -3248,6 +3248,14 @@ ggml_tensor * llama_context::sched_alloc_weight_copy_cb(ggml_backend_t backend, 
 // allocations; this callback only maps the slot tensors for a given layout.
 ggml_tensor * llama_context::sched_alloc_weight_copy(ggml_backend_t backend, ggml_tensor * src, int slot) {
     using pool_t = weight_copy_pool;
+    static const bool wc_trace = getenv("LLAMA_WCOPY_TRACE") != nullptr;
+    if (wc_trace) {
+        const char * why = slot < 0 ? "slot<0" : (slot >= (int) pool_t::n_slots ? "slot>=n" :
+                          (src->view_src != NULL ? "view" : "ok"));
+        if (strcmp(why, "ok") != 0) {
+            fprintf(stderr, "[wcopy] %s slot=%d %s\n", why, slot, src->name);
+        }
+    }
     if (slot < 0 || slot >= pool_t::n_slots || src->view_src != NULL) {
         return nullptr;
     }
