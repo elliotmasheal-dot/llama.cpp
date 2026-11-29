@@ -2729,7 +2729,13 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     if (getenv("GGML_SCHED_ALLOC_TRACE")) {
-        fprintf(stderr, "[alloc-trace] reserve: nodes = %d, leafs = %d\n", sched->graph.n_nodes, sched->graph.n_leafs);
+        int n_copies = 0;
+        for (int i = 0; i < sched->graph.n_nodes; ++i) {
+            if (strchr(sched->graph.nodes[i]->name, '#') != nullptr) {
+                ++n_copies;
+            }
+        }
+        fprintf(stderr, "[alloc-trace] reserve: nodes = %d, leafs = %d, copy nodes = %d\n", sched->graph.n_nodes, sched->graph.n_leafs, n_copies);
     }
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
@@ -2774,8 +2780,14 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     if (alloc_trace) {
-        fprintf(stderr, "[alloc-trace] nodes = %d, leafs = %d, splits = %d, split = %.2f ms, alloc = %.2f ms\n",
-                graph->n_nodes, graph->n_leafs, sched->n_splits, (t_a1 - t_a0)/1000.0, (ggml_time_us() - t_a1)/1000.0);
+        int n_copies = 0;
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            if (strchr(graph->nodes[i]->name, '#') != nullptr) {
+                ++n_copies;
+            }
+        }
+        fprintf(stderr, "[alloc-trace] nodes = %d, leafs = %d, copy nodes = %d, splits = %d, split = %.2f ms, alloc = %.2f ms\n",
+                graph->n_nodes, graph->n_leafs, n_copies, sched->n_splits, (t_a1 - t_a0)/1000.0, (ggml_time_us() - t_a1)/1000.0);
     }
 
     sched->is_alloc = true;
