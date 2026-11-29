@@ -30,7 +30,7 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 -ngl 99 -ncmoe 38 -dev Vulkan1 -t 8 -lm none -c 262144 -ctk q8_0 -ctv q8_0 \
   --spec-type draft-mtp --spec-draft-n-max 3 -ub 4096 -b 4096    # + LLAMA_MOE_CPU_ROUTER=1
 ```
-**PP 629.6 / TG 24.5**（MTP，acceptance 0.865，mean 3.50）——**带 MTP 的 PP 600+ 在 256K/10k 工况达成**（ub 4096 把上传按 token 摊薄 2×，并把 10k 的 pass 数从 5 降到 3，回避了 §7.0b 的每 pass 重打包）。TG 优先时用 `-ub 2048`：PP 553 / TG **27.5–28.4**（acceptance 0.78–0.87）；16K ctx 同 prompt：PP 563 / TG **30.7**。无 MTP 时 PP **710**（KV 自动 host-visible 2720 MiB，零显存）。`LLAMA_MOE_CPU_ROUTER=1` 在长 ctx 下 TG +13%（见上两行：ncmoe 38 24.5 / ncmoe 36 25.3）。注意中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定；ub 4096 的 compute buffer 更大，需 -1~2 层）。
+**PP 629.6 / TG 24.5**（MTP，acceptance 0.865，mean 3.50）——**带 MTP 的 PP 600+ 在 256K/10k 工况达成**（ub 4096 把上传按 token 摊薄 2×，并把 10k 的 pass 数从 5 降到 3，回避了 §7.0b 的每 pass 重打包）。TG 优先时用 `-ub 2048`：PP 553 / TG **27.5–28.4**（acceptance 0.78–0.87）；16K ctx 同 prompt：PP 563 / TG **30.7**。无 MTP 时 PP **710**（KV 自动 host-visible 2720 MiB，零显存）。**TG 更好的放置**（R10 实测）：`-ctk/-ctv q4_0` + `LLAMA_KV_HOST_MEM=1`（1.6 GiB host，零显存）→ 可放 6 层 GPU 专家（`-ncmoe 34/35`），TG **28.5/28.7**（acceptance **0.88–0.90，未退化**，mean 3.65–3.71），PP 563–566；`LLAMA_MOE_CPU_ROUTER=1` 在长 ctx 下 TG +13%。注意中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定；ub 4096 的 compute buffer 更大，需 -1~2 层）。TG 仍受 §7.0a 的串行链限制（29 → 50 需要双线程执行器）。
 
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
