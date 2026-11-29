@@ -2050,10 +2050,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         auto * ctx_tgt = this->params.ctx_tgt;
         auto * ctx_dft = this->params.ctx_dft;
 
+        static const bool spec_trace = getenv("LLAMA_SPEC_TRACE") != nullptr;
+        const int64_t t_proc_mtp = spec_trace ? ggml_time_us() : 0;
+        int64_t t_batch_done = 0;
+
         const size_t row_bytes = (size_t) n_embd * sizeof(float);
 
         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
-        if (!is_mem_shared) {
+        static const bool skip_mirror = getenv("LLAMA_SPEC_SKIP_MIRROR") != nullptr;
+        if (!is_mem_shared && !skip_mirror) {
             batch.clear();
 
             // pair each token with the tgt embedding shifted right by one position, and
@@ -2139,6 +2144,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             auto * mem_dft = llama_get_memory(ctx_dft);
 
+            t_batch_done = spec_trace ? ggml_time_us() : 0;
+
             bool ok = true;
             if (batch.size() > 0) {
                 // an empty batch means every sequence deferred its catch-up
@@ -2208,6 +2215,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             std::memcpy(pending_h[seq_id].data(),
                     verify_h[seq_id].data() + (size_t) (h_rows - 1) * n_embd, row_bytes);
+        }
+
+        if (spec_trace) {
+            const int64_t t_now = ggml_time_us();
+            fprintf(stderr, "[spec-trace] mtp process: n_tokens = %d, batch = %.2f ms, draft = %.2f ms, tail = %.2f ms (dev_rows = %d, h_rows = %d)\n",
+                    n_tokens, (t_batch_done - t_proc_mtp) / 1000.0, (t_now - t_batch_done) / 1000.0,
+                    (ggml_time_us() - t_now) / 1000.0, (int) dev_rows, (int) verify_h_rows[0]);
         }
 
         return true;

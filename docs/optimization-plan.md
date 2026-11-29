@@ -30,7 +30,7 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none -c 262144 -ctk q8_0 -ctv q8_0 \
   --spec-type draft-mtp --spec-draft-n-max 3 -ub 2048      # + LLAMA_MOE_CPU_ROUTER=1 提升长 ctx TG
 ```
-PP **707**（无 MTP，Q4_K_XL）/ **557**（MTP）；TG **28.3**（MTP，acceptance 0.78）。KV 自动切到 host-visible（2720 MiB，零显存）；q4 KV 时留在显存（ncmoe 38：PP 564 / TG 27.3）。16K ctx 同 prompt：PP 563 / TG **30.7**。注意 GEMM 预填充路径的 reserve 比 FA 大约 ~0.4 GiB（256K 下由 host KV 抵消），中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定）。
+PP **710**（无 MTP，Q4_K_XL）/ **558**（MTP）；TG **27.5–28.4**（MTP，acceptance 0.78–0.87）。MTP 的 PP 差值是 draft ctx 的预填充镜像（3.2 s 串行，见 §7.1d；`LLAMA_SPEC_SKIP_MIRROR=1` 可复现 PP 694）。KV 自动切到 host-visible（2720 MiB，零显存）；q4 KV 时留在显存（ncmoe 38：PP 564 / TG 27.3）。16K ctx 同 prompt：PP 563 / TG **30.7**。注意 GEMM 预填充路径的 reserve 比 FA 大约 ~0.4 GiB（256K 下由 host KV 抵消），中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定）。
 
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
@@ -172,6 +172,11 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | `LLAMA_KV_HOST_MEM` | auto | KV 放 host-visible 内存：`1`/`0` 强制，未设则按"KV > 设备内存/4"自动 |
 | `GGML_VK_SYSMEM_DEBUG` | 0 | 打印设备内存堆/类型表（排查 host-visible 分配落点） |
 | `GGML_VK_FA_BR` / `_BC` / `_RS` / `_STAGE` | — | FA tile/staging 实验覆盖（实测对预填充 310 GFLOPS 墙无效，保留作探针） |
+| `GGML_VK_FA_SPLIT_K_WGS` | 2 | decode FA 的 split_k 目标 workgroup/核数（2 已最优，4/8/16 单调变差） |
+| `LLAMA_SPEC_SKIP_MIRROR` | 0 | **仅诊断**：跳过 draft ctx 的预填充镜像（PP +22%，但 draft KV 为空、acceptance 退化） |
+| `LLAMA_SPEC_TRACE` / `LLAMA_SRV_PROC_TRACE` | 0 | MTP 镜像 / server 每次 `llama_process` 的分段时间 |
+| `LLAMA_GRAPH_BUILD_TRACE` | 0 | 每 ubatch 的图构建/分配/set_inputs 耗时（定位 host 侧开销） |
+| `LLAMA_RESERVE_TOP` | 0 | reserve 图里最大的 25 个张量 |
 
 ## 6. 复现
 
@@ -209,7 +214,7 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
    a. **量化 KV 的反量化搬到 GPU**：现在 K/V 走 CPU 的 quant→f32 CPY（Vulkan 只有 f32→quant 管线），每层 2 次 CPU 拷贝 + H2D；加一个 dequant→f16 的 Vulkan 拷贝管线可省掉 CPU split、把 f32 工作集减半（GEMM 的 K/V 读也减半）。这是当前 PP 图里 ~0.4 GiB 额外显存的主因。
    b. **FA 内核本身**（可选）：微基准 310 GFLOPS 的墙来自 row_split × GQA 的 K/V 重复读；要做就做成 GQA 折叠 + smem staging 的预填充内核，否则 GEMM 路径已经更快。decode 的 FA（1.5 ms/层 @10k）是 TG 的第二大项，值得单独优化（split_k / tile 已扫过，全部无收益）。
    c. `MUL_MAT_ID` 的 MMQ tile（原 §7.2）：当前有效算力 ~5 TFLOPS（峰值 69%），`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1。每个变体都必须过 PPL。
-   d. MTP 开启时 PP 掉 ~20%（707 → 557）。定量（`LLAMA_SRV_PROC_TRACE`）：目标模型 `llama_process` 5 个 ubatch 共 **14.1 s**，server 随后镜像给 draft ctx 的 `common_speculative_process` 另花 **1.5 s**（1 层 × 5 ubatch，每 ubatch ~300 ms：专家上传 ~105 + attention + h_nextn 输入拷贝 11–21 ms），再加 ~1.2 s 预解码开销。要 PP≥600（16.7 s）只需省 1 s：把 draft 镜像改成与目标下一个 ubatch 重叠（h_nextn 双缓冲 + 异步 spec process）或省掉它的 KV 预填充即可；这是 server 层的有界改动，尚未实现。
+   d. MTP 开启时 PP 掉 ~20%（710 → 558）。定量（`LLAMA_SRV_PROC_TRACE` + `LLAMA_SPEC_TRACE` + `LLAMA_SPEC_SKIP_MIRROR` 对照）：目标模型 5 个 ubatch 的 `llama_process` 共 14.1 s；之后每个 ubatch 再把同一批镜像进 draft ctx（`common_speculative_process`，1 层）——单次 267–360 ms，其中它自己的图只有 ~21 ms，其余是**等目标 h_nextn 行就绪**（RAW：h_nextn 在目标图末尾写出，draft 图经 `ctx_state_src` 直接读设备行）。`LLAMA_SPEC_SKIP_MIRROR=1` 跳过镜像：PP **566 → 694**（+22%），证明这 3.2 s 是串行墙钟而不是被重叠的等待。要 PP≥600 有两条路：目标 ubatch 与 draft 镜像真正重叠（h_nextn 双缓冲 + 异步 spec process，server 层有界改动）；或让 draft 延迟追平（先降 acceptance）。上游设计如此，尚未实现。
 3. ~~**两卡专家并行**~~（**否决，2026-11-26 用户裁决**，理由与边界见 §4 反模式末条）。
 4. **混合量化**：CPU 层 Q4_K（已由 Q4_K_XL 文件等效达成）/ 更低 bpw 变体；head 可再探 q4_0/q3（PPL 判定）。
 5. **功耗测量**：LibreHardwareMonitor 或 CPU 占用代理（尚无数据）。
