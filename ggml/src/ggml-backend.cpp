@@ -2146,12 +2146,6 @@ static bool ggml_backend_sched_alloc_splits(ggml_backend_sched_t sched) {
             backend_ids_changed = true;
         }
     }
-    for (int i = 0; i < sched->graph.n_leafs && !backend_ids_changed; i++) {
-        if (sched->leaf_backend_ids[i] != sched->reserve_leaf_backend_ids[i] &&
-            sched->bufts[sched->leaf_backend_ids[i]] != sched->bufts[sched->reserve_leaf_backend_ids[i]]) {
-            backend_ids_changed = true;
-        }
-    }
 
     // allocate graph
     if (backend_ids_changed || !ggml_gallocr_alloc_graph(sched->galloc, &sched->graph)) {
@@ -2733,6 +2727,10 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
     ggml_backend_sched_synchronize(sched);
 
     ggml_backend_sched_split_graph(sched, measure_graph);
+
+    if (getenv("GGML_SCHED_ALLOC_TRACE")) {
+        fprintf(stderr, "[alloc-trace] reserve: nodes = %d, leafs = %d\n", sched->graph.n_nodes, sched->graph.n_leafs);
+    }
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
         return false;
