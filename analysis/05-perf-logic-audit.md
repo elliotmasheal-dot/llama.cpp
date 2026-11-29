@@ -13,7 +13,7 @@
 | P0-1 | worst-case reserve 按 `n_outputs_max` 预留 LM head | `llama-context.cpp:860,1090,345` | CLI 安全；llama-bench 多预留 1.9 GiB | **已实测 + 已修** |
 | P0-2 | host-weight 槽池延迟分配、脱离记账、每 context 一份 | `llama-context.cpp:3157+`、`common/fit.cpp:716` | 408–486 MiB 落在 WDDM 换页区 | 静态确认 |
 | P0-3 | used 掩码按 ids 指针缓存 | `llama-context.cpp:3417` | 已由每次图计算的 `copy_experts.reset()` 限定作用域（上游 `6753a033f`） | **非缺陷（复核）** |
-| P0-4 | `weight_slot` 在槽池接受前赋值 | `ggml-backend.cpp:1843,2185` | 回退路径的 WAR 竞争 | 静态确认 |
+| P0-4 | `weight_slot` 在槽池接受前赋值 | `ggml-backend.cpp:1843,2185` | 回退路径的 WAR 竞争 | **已修复 + 验证** |
 | P1-1 | router 设备阈值 64 vs offload 阈值 32 | `llama-graph.cpp:2378`、`ggml-vulkan.cpp:17595` | 32–63 token 三态区间未测且双输 | 静态确认 |
 | P1-2 | PP 非权重跨后端拷贝回退到 host 级 drain | `ggml-backend.cpp:2243` | 长 ctx 敏感 | 静态确认 |
 | P1-3 | 上传 ring 的 barrier / 失败路径 / 常量耦合 | `ggml-vulkan.cpp:14426+` | 脆弱 | 静态确认 |
@@ -152,9 +152,15 @@ if (pooled != NULL) { ... } else { /* 普通 galloc 拷贝 */ }
 - 只等待“同一 slot 在 3 个 split 之前”的事件（跳过了紧邻前一 split 对同一 galloc 区域的写入）；
 - 记录 slot 事件而非通用事件。
 
-这是明确的 WAR 竞争/潜在数据损坏路径。当前专家权重是 base tensor 且首个 PP 图即建池，主路径未触发；任何 host 权重的 view 形式会触发。
+这是明确的 WAR 竞争/潜在数据损坏路径。当前专家权重是 base tensor 且首个 PP 图即建池，主路径未触发；任何 host 权重的 view/超大张量会触发。
 
-建议：在 split 上记录 `pooled` 布尔值，仅当返回池张量时才使用 slot 事件；否则退回“最近一次 compute”事件。
+**修复（2026-11-29）**：
+
+- `ggml_backend_sched_split` 新增与 `inputs` 平行的 `bool * inputs_pooled`；在 `split_graph` 里每创建一个输入拷贝就记录 `pooled != NULL`；`inputs_grow`/`sched_free` 同步 realloc/free。
+- `copy_event_slot()` 只有在**该输入**确实使用池张量时才返回槽事件；回退输入返回 `last_event_slot`（最近一次 compute 的通用事件），恢复原始 WAR 语义。
+- split 结尾仍按 `weight_slot >= 0` 记录槽事件：即使该 split 的某个输入回退，记录也是保守正确的（下一个同槽拷贝多等一点，不会少等）；`last_ev_slot` 因此始终指向最近事件。
+
+**验证**：构造强制回退路径 `-ot '^output\.weight=CPU'`（output.weight 515 MiB > 槽步长 210 MiB → `sched_alloc_weight_copy` 返回 NULL）。1-chunk PPL：正常路径 **7.6176**，回退路径 **7.6176**，逐位一致；完整 PPL 门在 P0-4 构建上复跑：**6.7566 / 6.7566 / 6.7451**，与修复前逐位一致（见 §9.5）。该人工配置每 pass 134s 是 515 MiB host 权重拷贝叠加显存压力的副作用，不是正常路径的回退成本。
 
 ---
 
@@ -337,10 +343,11 @@ compute buffer 的数字是确定性的；pp t/s 的 601–647 差异是笔记�
 - gpu-split 与文档 R6 的 Q4_K_XL 基线 **6.7566 逐位一致**；cache 与 split 逐位一致（cache 不改变数值路径）；CPU vs GPU **−0.17%**（≤1% 门限）。
 - 脚本对 `baseline.json`（IQ4_XS 的 6.8903）报 FAIL，是模型文件不同所致；按 docs 的“换模型文件时按文件自身基线判定”规则，本次 **PASS**。
 - 附带修复：`bench_moe.py:find_tool` 支持 VS 多配置生成器的 `build/bin/Release/` 路径（此前直接 `missing tool`）。
+- **P0-4 构建复跑同一门**：6.7566 / 6.7566 / 6.7451，与修复前逐位一致。
 
 ### 9.6 后续验证顺序
 
-1. P0-4：`weight_slot` 回退路径的 WAR 修复；标准 PPL/PP 回归（数值应逐位一致）。
+1. P0-4 已完成并验证（§4）：强制回退路径 PPL 一致，完整 PPL 门逐位一致。
 2. P0-3 经复核为非缺陷（§3），无需修改；保留 `copy_experts.reset()`。
 3. `bench_moe.py` 增加 MTP acceptance 下限与生产放置的 PPL 变体。
 4. 长 ctx 下用 `LLAMA_EXPERT_TRACE` / `GGML_VK_UPLOAD_TRACE` 复测槽池是否仍会被换页（本次只测了放置悬崖与分配顺序）。

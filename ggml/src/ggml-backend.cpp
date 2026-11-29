@@ -1181,6 +1181,10 @@ struct ggml_backend_sched_split {
     int inputs_capacity;
     // ping-pong slot of the host weight copies of this split (-1 = none), see callback_alloc_copy
     int weight_slot;
+    // per input: whether tensor_id_copy points at a callback-provided pool slot.
+    // a callback that returns NULL falls back to a regular ggml-alloc copy, whose
+    // WAR wait must use the general last-compute event, not the slot event.
+    bool * inputs_pooled;
     // graph view of this split
     struct ggml_cgraph graph;
 };
@@ -1297,6 +1301,12 @@ static void ggml_backend_sched_split_inputs_grow(struct ggml_backend_sched_split
         GGML_ABORT("failed to grow split inputs container");
     }
     split->inputs = pnew;
+    auto * pnew_pooled = (bool *) realloc((void *) split->inputs_pooled, new_cap * sizeof(bool));
+    if (pnew_pooled == NULL) {
+        GGML_LOG_ERROR("%s: failed to allocate %zu bytes\n", __func__, new_cap * sizeof(bool));
+        GGML_ABORT("failed to grow split inputs pooled flags");
+    }
+    split->inputs_pooled = pnew_pooled;
     split->inputs_capacity = new_cap;
 }
 
@@ -1867,6 +1877,7 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
                             ggml_backend_sched_split_inputs_grow(split);
                         }
                         split->inputs[n_inputs] = src;
+                        split->inputs_pooled[n_inputs] = pooled != NULL;
                     }
                     // inputs of nodes that are not computed (e.g. the unselected branches of ggml_build_forward_select)
                     // stay in the split so that the allocation does not change, but they do not need to be copied
@@ -2182,8 +2193,22 @@ static int ggml_backend_sched_last_event_slot(const struct ggml_backend_sched * 
     return sched->pingpong_weight_copies ? sched->last_ev_slot[backend_id] : sched->cur_copy;
 }
 
+// whether this input's destination is one of the callback-provided pool slots.
+// a fallback (regular ggml-alloc) copy must not use the slot event: the slot may be
+// reused while its galloc region is still being read, and vice versa.
+static bool ggml_backend_sched_input_is_pooled(const struct ggml_backend_sched_split * split, const struct ggml_tensor * input) {
+    GGML_ASSERT(split->n_inputs == 0 || split->inputs_pooled != NULL);
+    for (int i = 0; i < split->n_inputs; i++) {
+        if (split->inputs[i] == input) {
+            return split->inputs_pooled[i];
+        }
+    }
+    return false;
+}
+
 static int ggml_backend_sched_copy_event_slot(const struct ggml_backend_sched * sched, const struct ggml_backend_sched_split * split, const struct ggml_tensor * input) {
-    if (sched->pingpong_weight_copies && split->weight_slot >= 0 && ggml_backend_sched_is_host_weight(input)) {
+    if (sched->pingpong_weight_copies && split->weight_slot >= 0 && ggml_backend_sched_is_host_weight(input) &&
+            ggml_backend_sched_input_is_pooled(split, input)) {
         return 1 + split->weight_slot;
     }
     return ggml_backend_sched_last_event_slot(sched, split->backend_id);
@@ -2632,6 +2657,7 @@ void ggml_backend_sched_free(ggml_backend_sched_t sched) {
     ggml_hash_set_free(&sched->hash_set);
     for (int i = 0; i < sched->splits_capacity; i++) {
         free(sched->splits[i].inputs);
+        free(sched->splits[i].inputs_pooled);
     }
     free(sched->splits);
     free(sched->graph_inputs);
