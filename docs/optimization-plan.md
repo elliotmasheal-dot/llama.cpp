@@ -27,10 +27,10 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 **长 prompt + 256K ctx（R9，10k prompt 实际工况）**：
 
 ```
--ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none -c 262144 -ctk q8_0 -ctv q8_0 \
-  --spec-type draft-mtp --spec-draft-n-max 3 -ub 2048      # + LLAMA_MOE_CPU_ROUTER=1 提升长 ctx TG
+-ngl 99 -ncmoe 38 -dev Vulkan1 -t 8 -lm none -c 262144 -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 3 -ub 4096 -b 4096    # + LLAMA_MOE_CPU_ROUTER=1
 ```
-PP **710**（无 MTP，Q4_K_XL）/ **558**（MTP）；TG **27.5–28.4**（MTP，acceptance 0.78–0.87）。MTP 的 PP 差值是 draft ctx 的预填充镜像（3.2 s 串行，见 §7.1d；`LLAMA_SPEC_SKIP_MIRROR=1` 可复现 PP 694）。KV 自动切到 host-visible（2720 MiB，零显存）；q4 KV 时留在显存（ncmoe 38：PP 564 / TG 27.3）。16K ctx 同 prompt：PP 563 / TG **30.7**。注意 GEMM 预填充路径的 reserve 比 FA 大约 ~0.4 GiB（256K 下由 host KV 抵消），中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定）。
+**PP 629.6 / TG 24.5**（MTP，acceptance 0.865，mean 3.50）——**带 MTP 的 PP 600+ 在 256K/10k 工况达成**（ub 4096 把上传按 token 摊薄 2×，并把 10k 的 pass 数从 5 降到 3，回避了 §7.0b 的每 pass 重打包）。TG 优先时用 `-ub 2048`：PP 553 / TG **27.5–28.4**（acceptance 0.78–0.87）；16K ctx 同 prompt：PP 563 / TG **30.7**。无 MTP 时 PP **710**（KV 自动 host-visible 2720 MiB，零显存）。`LLAMA_MOE_CPU_ROUTER=1` 在长 ctx 下 TG +13%（见上两行：ncmoe 38 24.5 / ncmoe 36 25.3）。注意中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定；ub 4096 的 compute buffer 更大，需 -1~2 层）。
 
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
@@ -76,6 +76,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | R7 2026-11-25 | 长prompt塌陷定位（WDDM 显存悬崖）+ 工况配置 | 10k prompt MTP：PP 56.7 → **201.4**（3.6×），TG 4.9 → **27.9**（5.7×）；PPL 6.7502 PASS |
 | R8 2026-11-29 | bench 口径修正（全输出 / reserve）+ P0-2 槽池与 MTP gate | 10.4k ncmoe30 **125.5 → 228.5**；16k 悬崖 **29→30**；reserve 冷分配与 eager/lazy 均中性；draft 误分配修复 TG **8.4 → 23.3** |
 | R9 2026-11-29 | 长 ctx PP：GEMM 预填充注意力替换 FA + host-visible KV | pp2048@d8192 **160 → 674**（4.2×）；pp10000 **256 → 701**；256K ctx/10k prompt **PP 707**（无 MTP）/ 557（MTP）；PPL 逐位一致；TG 28.3（256K）/ 30.7（16K） |
+| R10 2026-11-30 | 分配器/预留修复 + `-ub 4096`（长 prompt） | bench prompt 图 **零重打包**（此前 15–615 ms/pass）；256K/10k MTP **PP 558 → 629.6**（600+ 达成）/ TG 24.5；16K 同工况 PP 615.6 |
 
 **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
