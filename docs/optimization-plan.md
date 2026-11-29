@@ -214,6 +214,12 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
 1. **双队列流水执行器**：scheduler 把每层拆成 GPU 任务（attention、GPU 常驻层 MoE）与 CPU 任务（host 层 MoE），由提交线程与 CPU worker 线程并行消费；层间依赖用设备时间线信号量（已有 `ggml_backend_event_*`）+ host 侧自旋标志，不再每次 `vkQueueSubmit` + fence。
 2. **激活双缓冲**：`attn_post_norm` / `ffn_moe_down` 的跨设备交接用 2 份缓冲，允许提交提前一层，CPU 不再阻塞在「等 GPU 本层」。
 3. **上限**：36 host 层下界 47.6 t/s，34 host 层（6 层 GPU 专家 = 2.9 GiB，q4 KV 时 256K 可容纳）约 50 t/s；30 host 层约 53 t/s。所以**重设计 + 更激进的放置**能把 256K/10K 推到 50 档，但没有任何余量——2 GiB 级别的额外开销（例如 16 ms/轮）就会把它打回 45。
+
+### 7.0b 分配器重打包：已修 3/4，剩最后一项（2026-11-30）
+
+- 已实现：① gallocr 按 graph shape（node 数）记住每个 node 槽位的最大尺寸（grow-only 地板）；② 调度器按"预留时的 backend 分配"判断是否重预留，而不是与上一个图比较（prompt/token 图交替曾被误判为变化并摧毁最坏情况预留）；③ K/V 缓存总是经过一个 view（此前 reserve-only 的截断 view 让 reserve 图每层多 2 个节点）；④ draft 镜像改为异步提交 + GPU 侧等待（draft 的 `llama_process` **360 → 35–40 ms/ubatch**，`LLAMA_SPEC_ASYNC_MIRROR=1`）。
+- 效果：bench 路径的 prompt 图现在 **2–3 ms 分配、零重打包**（此前 15–615 ms/pass）；PPL 逐位一致（6.7566/6.7566/6.7451）。
+- **最后一项**：MTP 下 reserve 的 **split 图是 7253 节点**（构建图 6660 + ~593 个 split-输入拷贝节点），运行时 split 图只有 6660 → 节点数按定义无法匹配，于是每个 prompt pass 仍回退重打包（134/375/613 ms ≈ 1.1 s）。根因在 `split_graph` 的输入拷贝省略策略（`hv_tensor_requires_copy`）在 reserve 与运行时不一致；修复后 draft 的异步镜像才能兑现，带 MTP 的 PP 预期 **~690**。
 4. MTP 侧：draft 镜像的 staging（h_nextn 行拷入 draft 自有缓冲）+ 延迟镜像，见 §7.1d，可让带 MTP 的 PP 回到 ~690。
 
 0. **TG 的 50 目标：R9 定量的物理边界**。10k prompt / ncmoe 36 / router：verify 图 `GGML_SCHED_TRACE` total **93 ms**，其中 copies 42 ms（绝大多数是等 GPU 本层 attention 的 RAW 等待，0.6 ms/层）、submit 51 ms（其中 CPU 专家 matmul 43 ms、Vulkan 录制/提交 7 ms）；`GGML_VK_PERF_LOGGER` 实测 decode attention 仅 **0.31 ms/层（1 token）/ 0.60 ms/层（3 token）**，head 2.5 ms/pass（`MUL_MAT_VEC q8_0 m=248320 n=3 k=2048`，540 MB @ 216 GB/s）。链式结构：每层 = GPU attention 0.6 + 等它 + CPU MoE 1.1，**严格串行**（本层 MoE 需要本层 attention，下一层 attention 需要本层 MoE；verify 的 4 个 token 同一序列、因果相关，不能拆流重叠）。于是每轮 ~40×(0.6+1.1)=68 ms + head 7.5 + draft ~10 + submit 7 ≈ **93–106 ms**。50 t/s（mean 3.26 → 62 ms/轮）需要每层 1.55 ms，即 CPU MoE ≈0.9 ms（需 28–30 层 GPU 专家 = 13–14 GiB，256K 下 KV 另占 1.4–2.7 GiB）——8 GiB 卡做不到；减往返成本（持久命令缓冲/用户态栅栏）只能补 ~15 ms（→40 t/s 档）。n_max 扫描（3 最优）、split_k 密度（2/CU 已最优，4→16 单调变差）、`GGML_SCHED_EVENTS=0`（TG +10% 但 PP −37%）均已实测。**结论：TG 50 在本机不可达**，除非换执行模型（把 GPU 与 CPU 工作真正重叠，需要双线程调度器）或更大的卡。
