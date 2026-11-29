@@ -4647,12 +4647,17 @@ private:
         // yield to the queue, so we can still handle metrics tasks while decoding
         // note: the sync is done here too, so that the wait is also covered by the yield
         int ret = 0;
+        static const bool srv_proc_trace = getenv("LLAMA_SRV_PROC_TRACE") != nullptr;
+        const auto t_proc_us = srv_proc_trace ? ggml_time_us() : 0;
         queue_tasks.yield_to_queue([&]() {
             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
             if (ret == 0 && has_output) {
                 llama_synchronize(ctx_tgt);
             }
         });
+        if (srv_proc_trace) {
+            SRV_INF("llama_process: n_tokens = %d, %.2f ms\n", (int) batch.view.size(), (ggml_time_us() - t_proc_us)/1000.0);
+        }
 
         if (ret != 0) {
             {
@@ -4712,9 +4717,14 @@ private:
         //       ref: https://github.com/ggml-org/llama.cpp/pull/22728#issuecomment-4400925384
         if (spec) {
             bool ok = true;
+            static const bool srv_spec_trace = getenv("LLAMA_SRV_PROC_TRACE") != nullptr;
+            const auto t_spec_us = srv_spec_trace ? ggml_time_us() : 0;
             queue_tasks.yield_to_queue([&]() {
                 ok = common_speculative_process(spec.get(), batch.view);
             });
+            if (srv_spec_trace) {
+                SRV_INF("spec process: n_tokens = %d, %.2f ms\n", (int) batch.view.size(), (ggml_time_us() - t_spec_us)/1000.0);
+            }
 
             if (!ok) {
                 SRV_ERR("%s", "failed to process speculative batch\n");

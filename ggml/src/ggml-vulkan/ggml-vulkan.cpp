@@ -9339,6 +9339,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     // Use a placeholder core count if one isn't available. split_k is a big help for perf.
     const uint32_t shader_core_count = ctx->device->shader_core_count ? ctx->device->shader_core_count * shader_core_count_multiplier : 16;
 
+    // target number of workgroups per core (experimental override for tuning the decode split_k)
+    static const uint32_t split_k_wgs_per_core = [] {
+        const char * e = getenv("GGML_VK_FA_SPLIT_K_WGS");
+        return e ? (uint32_t) atoi(e) : 2u;
+    }();
+
     const uint32_t Br = fa_pipeline_state.Br;
     const uint32_t Bc = fa_pipeline_state.Bc;
 
@@ -9354,18 +9360,18 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         const uint32_t total_blocks = CEIL_DIV((uint32_t)n_kv_max, Bc);
         const uint32_t base_wgs = (gqa_ratio > 1 ? workgroups_x : Tr) * workgroups_y * workgroups_z;
         if (base_wgs < shader_core_count * 2) {
-            split_k = shader_core_count * 2 / base_wgs;
+            split_k = shader_core_count * split_k_wgs_per_core / base_wgs;
         }
         split_k = std::max(1u, std::min(split_k, total_blocks));
         // Match the shader's per-split block count so no split is empty.
         const uint32_t per_blocks = CEIL_DIV(total_blocks, split_k);
         split_k = CEIL_DIV(total_blocks, per_blocks);
     } else if (gqa_ratio > 1 && workgroups_x <= Br) {
-        split_k = shader_core_count * 2 / (workgroups_x * workgroups_y * workgroups_z);
+        split_k = shader_core_count * split_k_wgs_per_core / (workgroups_x * workgroups_y * workgroups_z);
     } else if (gqa_ratio <= 1) {
         uint32_t total_wgs_no_split = Tr * workgroups_y * workgroups_z;
         if (total_wgs_no_split < shader_core_count * 2) {
-            split_k = shader_core_count * 2 / total_wgs_no_split;
+            split_k = shader_core_count * split_k_wgs_per_core / total_wgs_no_split;
         }
     }
 

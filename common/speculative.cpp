@@ -338,7 +338,14 @@ struct common_speculative_impl_draft_simple : public common_speculative_impl {
             return true;
         }
 
+        static const bool trace_process = getenv("LLAMA_SPEC_TRACE") != nullptr;
+        const int64_t t_proc = trace_process ? ggml_time_us() : 0;
+
         const int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+
+        if (trace_process) {
+            fprintf(stderr, "[spec-trace] draft process: n_tokens = %d, %.2f ms\n", (int) batch.size(), (ggml_time_us() - t_proc) / 1000.0);
+        }
 
         if (ret != 0) {
             SPC_ERR("failed to decode draft batch, ret = %d\n", ret);

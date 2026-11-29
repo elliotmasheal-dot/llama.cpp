@@ -1881,11 +1881,15 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         ggml_backend_sched_reset(sched.get());
         ggml_backend_sched_set_eval_callback(sched.get(), cparams.cb_eval, cparams.cb_eval_user_data);
 
-        //const auto t_start_us = ggml_time_us();
+        static const bool gb_trace = getenv("LLAMA_GRAPH_BUILD_TRACE") != nullptr;
+        const auto t_start_us = gb_trace ? ggml_time_us() : 0;
 
         gf = model.build_graph(gparams);
 
-        //LLAMA_LOG_INFO("graph build time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (gb_trace) {
+            LLAMA_LOG_INFO("%s: graph build time: %.3f ms (n_tokens = %d, nodes = %d, ctx = %p)\n", __func__,
+                    (ggml_time_us() - t_start_us)/1000.0, (int) ubatch.n_tokens, ggml_graph_n_nodes(gf), (void *) this);
+        }
 
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
@@ -1893,10 +1897,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
             return nullptr;
         }
 
+        static const bool gb_trace_alloc = getenv("LLAMA_GRAPH_BUILD_TRACE") != nullptr;
+        const auto t_alloc_us = gb_trace_alloc ? ggml_time_us() : 0;
+
         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
             ret = GGML_STATUS_ALLOC_FAILED;
             return nullptr;
+        }
+
+        if (gb_trace_alloc) {
+            LLAMA_LOG_INFO("%s: graph alloc time: %.3f ms (n_tokens = %d)\n", __func__,
+                    (ggml_time_us() - t_alloc_us)/1000.0, (int) ubatch.n_tokens);
         }
 
         gf_res_prev_active = res;
@@ -1904,12 +1916,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
 
     // set the input data for the input tensors
     {
-        //const auto t_start_us = ggml_time_us();
+        static const bool gb_trace_inp = getenv("LLAMA_GRAPH_BUILD_TRACE") != nullptr;
+        const auto t_inputs_us = gb_trace_inp ? ggml_time_us() : 0;
 
         // FIXME this call causes a crash if any model inputs were not used in the graph and were therefore not allocated
         res->set_inputs(&ubatch);
 
-        //LLAMA_LOG_INFO("graph set inputs time: %.3f ms\n", (ggml_time_us() - t_start_us)/1000.0);
+        if (gb_trace_inp) {
+            LLAMA_LOG_INFO("%s: set_inputs time: %.3f ms (n_tokens = %d)\n", __func__,
+                    (ggml_time_us() - t_inputs_us)/1000.0, (int) ubatch.n_tokens);
+        }
     }
 
     const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
