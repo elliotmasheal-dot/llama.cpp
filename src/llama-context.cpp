@@ -520,6 +520,10 @@ llama_context::llama_context(
         // (see llama_model::moe_router_dev and llama-graph.cpp build_moe_ffn)
         init_moe_router_shadows();
 
+        // the hot upload destinations for host experts: reserve them before the KV and
+        // compute buffers so that they do not end up at the tail of the device budget
+        init_weight_copy_pools();
+
         // graph outputs buffer
         {
             if (output_reserve(params.n_seq_max) < params.n_seq_max) {
@@ -3153,63 +3157,35 @@ ggml_tensor * llama_context::sched_alloc_weight_copy_cb(ggml_backend_t backend, 
 // (gate, up, down) rotate over three slots, so each copy only waits for the
 // compute that read the same slot one layer earlier, not for the copy right
 // before it. ggml-alloc leaves tensors with data set alone, so these do not
-// consume scheduler compute buffer space.
+// consume scheduler compute buffer space. the dedicated buffer is normally
+// reserved at context init (init_weight_copy_pools), before the KV/compute
+// allocations; this callback only maps the slot tensors for a given layout.
 ggml_tensor * llama_context::sched_alloc_weight_copy(ggml_backend_t backend, ggml_tensor * src, int slot) {
     using pool_t = weight_copy_pool;
     if (slot < 0 || slot >= pool_t::n_slots || src->view_src != NULL) {
         return nullptr;
     }
 
-    const char * backend_name = ggml_backend_name(backend);
-
-    // the slot stride must hold every host weight tensor of the model: the copy
-    // tensors are created once and the scheduler caches their pointers for later
-    // graphs, so the pool cannot grow after the first allocation
-    size_t stride = ggml_nbytes(src);
-    for (const auto & kv : model.tensors_by_name) {
-        const ggml_tensor * t = kv.second;
-        if (kv.first.find("_exps") == std::string::npos) {
-            continue;
-        }
-        if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) ||
-            ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
-            continue;
-        }
-        stride = std::max(stride, ggml_nbytes(t));
+    // note: no_alloc (fit/measurement) contexts reach this path as well. letting them
+    // allocate the pool is intentional: the estimator charges 3*max_exps separately
+    // (common/fit.cpp), so the pooled copy tensors must not also appear in the galloc
+    // breakdown, or the two would be counted twice.
+    // normally the pool is created eagerly in init_weight_copy_pools(); this also
+    // covers tensors/backends that were not anticipated there (e.g. a large host
+    // weight from -ot, or an n_ubatch below the op-offload threshold)
+    if (!ensure_weight_copy_pool(backend, weight_copy_slot_stride(ggml_nbytes(src)))) {
+        return nullptr;
     }
-    stride = GGML_PAD(stride, 64*1024);
 
-    auto it = weight_copy_pools.find(backend_name);
-    if (it == weight_copy_pools.end()) {
-        ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
-        if (buft == nullptr) {
-            return nullptr;
-        }
-
-        pool_t p;
-        ggml_init_params params = {
-            /* .mem_size   = */ 64*ggml_tensor_overhead() + 4096,
-            /* .mem_buffer = */ nullptr,
-            /* .no_alloc   = */ true,
-        };
-        p.ctx = ggml_init(params);
-        if (p.ctx == nullptr) {
-            return nullptr;
-        }
-        p.buffer = ggml_backend_buft_alloc_buffer(buft, stride*pool_t::n_slots);
-        if (p.buffer == nullptr) {
-            LLAMA_LOG_WARN("%s: failed to allocate weight copy slots (%zu bytes x %d), falling back to scheduler allocation\n",
-                    __func__, stride, pool_t::n_slots);
-            ggml_free(p.ctx);
-            return nullptr;
-        }
-        p.slot_stride = stride;
-        weight_copy_bytes += stride*pool_t::n_slots;
-        LLAMA_LOG_INFO("%s: weight copy slots on %s: %.1f MiB x %d (total %.1f MiB)\n",
-                __func__, backend_name, stride/(1024.0*1024.0), pool_t::n_slots, weight_copy_bytes/(1024.0*1024.0));
-        it = weight_copy_pools.emplace(backend_name, std::move(p)).first;
-    }
+    auto it = weight_copy_pools.find(ggml_backend_name(backend));
+    GGML_ASSERT(it != weight_copy_pools.end());
     pool_t & pool = it->second;
+
+    if (ggml_nbytes(src) > pool.slot_stride) {
+        // a later graph introduced a larger host weight than the pool was sized for;
+        // do not grow it (the scheduler caches the pointers), fall back for this copy
+        return nullptr;
+    }
 
     char layout[256];
     snprintf(layout, sizeof(layout), "%s|%" PRId64 "x%" PRId64 "x%" PRId64 "x%" PRId64,
@@ -3219,9 +3195,6 @@ ggml_tensor * llama_context::sched_alloc_weight_copy(ggml_backend_t backend, ggm
 
     auto it2 = pool.tensors.find(key);
     if (it2 == pool.tensors.end()) {
-        if (ggml_nbytes(src) > pool.slot_stride) {
-            return nullptr;
-        }
         ggml_tensor * t = ggml_new_tensor(pool.ctx, src->type, ggml_n_dims(src), src->ne);
         if (t == nullptr) {
             return nullptr;
@@ -3233,6 +3206,130 @@ ggml_tensor * llama_context::sched_alloc_weight_copy(ggml_backend_t backend, ggm
     }
 
     return it2->second;
+}
+
+size_t llama_context::weight_copy_slot_stride(size_t at_least) const {
+    // the slot stride must hold every host weight tensor of the model: the copy
+    // tensors are created once and the scheduler caches their pointers for later
+    // graphs, so the pool cannot grow after the first allocation
+    size_t stride = at_least;
+    for (const auto & kv : model.tensors_by_name) {
+        const ggml_tensor * t = kv.second;
+        if (kv.first.find("_exps") == std::string::npos) {
+            continue;
+        }
+        if (t->buffer == nullptr || !ggml_backend_buffer_is_host(t->buffer) ||
+            ggml_backend_buffer_get_usage(t->buffer) != GGML_BACKEND_BUFFER_USAGE_WEIGHTS) {
+            continue;
+        }
+        stride = std::max(stride, ggml_nbytes(t));
+    }
+    return stride == 0 ? 0 : GGML_PAD(stride, 64*1024);
+}
+
+bool llama_context::ensure_weight_copy_pool(ggml_backend_t backend, size_t stride) {
+    using pool_t = weight_copy_pool;
+
+    const char * backend_name = ggml_backend_name(backend);
+    if (weight_copy_pools.find(backend_name) != weight_copy_pools.end()) {
+        return true;
+    }
+    if (stride == 0) {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_get_default_buffer_type(backend);
+    if (buft == nullptr) {
+        return false;
+    }
+
+    pool_t p;
+    ggml_init_params params = {
+        /* .mem_size   = */ 64*ggml_tensor_overhead() + 4096,
+        /* .mem_buffer = */ nullptr,
+        /* .no_alloc   = */ true,
+    };
+    p.ctx = ggml_init(params);
+    if (p.ctx == nullptr) {
+        return false;
+    }
+    p.buffer = ggml_backend_buft_alloc_buffer(buft, stride*pool_t::n_slots);
+    if (p.buffer == nullptr) {
+        LLAMA_LOG_WARN("%s: failed to allocate weight copy slots on %s (%.1f MiB x %d), falling back to scheduler allocation\n",
+                __func__, backend_name, stride/(1024.0*1024.0), pool_t::n_slots);
+        ggml_free(p.ctx);
+        return false;
+    }
+    p.slot_stride = stride;
+    weight_copy_bytes += stride*pool_t::n_slots;
+    LLAMA_LOG_INFO("%s: weight copy slots on %s: %.1f MiB x %d (total %.1f MiB)\n",
+            __func__, backend_name, stride/(1024.0*1024.0), pool_t::n_slots, weight_copy_bytes/(1024.0*1024.0));
+    weight_copy_pools.emplace(backend_name, std::move(p));
+    return true;
+}
+
+// create the slot pools before the KV and compute buffers. the first host-expert
+// upload otherwise allocates them after those buffers, i.e. at the tail of the device
+// budget, which on WDDM is where the paging cliff is (measured in R7). allocating them
+// early does not create memory, but it makes the residency deterministic and the cost
+// visible; the fit estimator charges the same amount (common/fit.cpp).
+// LLAMA_MOE_EAGER_SLOTS=0 restores the lazy allocation for A/B measurements.
+void llama_context::init_weight_copy_pools() {
+    static const bool eager = [] {
+        const char * env = getenv("LLAMA_MOE_EAGER_SLOTS");
+        return env == nullptr || strcmp(env, "0") != 0;
+    }();
+    if (!eager || model.no_alloc() || !cparams.op_offload) {
+        return;
+    }
+    // the Vulkan backend offloads host-weight ops only at >= GGML_OP_OFFLOAD_MIN_BATCH
+    // tokens (default 32), so a graph that cannot reach that never uses a slot
+    if (cparams.n_ubatch < 32) {
+        return;
+    }
+
+    const size_t stride = weight_copy_slot_stride(0);
+    if (stride == 0) {
+        return; // no host experts
+    }
+
+    // a pool is needed on the device that computes the non-expert weights of a layer
+    // whose experts are in host memory (same inference as init_moe_router_shadows).
+    // an MTP context shares the model with the target but only runs the NextN blocks,
+    // so it must not reserve pools for the target's host-expert trunk layers.
+    const size_t il_begin = cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP ? model.hparams.n_layer() : 0;
+    std::vector<ggml_backend_t> targets;
+    for (size_t il = il_begin; il < model.layers.size(); ++il) {
+        const auto & layer = model.layers[il];
+        const ggml_tensor * down = layer.ffn_down_exps;
+        if (down == nullptr || down->buffer == nullptr || !ggml_backend_buffer_is_host(down->buffer)) {
+            continue;
+        }
+        const ggml_tensor * ref = layer.attn_norm != nullptr ? layer.attn_norm : layer.ffn_norm;
+        if (ref == nullptr || ref->buffer == nullptr || ggml_backend_buffer_is_host(ref->buffer)) {
+            continue;
+        }
+        ggml_backend_dev_t dev = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(ref->buffer));
+        for (auto & b : backends) {
+            if (ggml_backend_get_device(b.get()) == dev) {
+                if (std::find(targets.begin(), targets.end(), b.get()) == targets.end()) {
+                    targets.push_back(b.get());
+                }
+                break;
+            }
+        }
+    }
+
+    size_t n_pools = 0;
+    for (ggml_backend_t backend : targets) {
+        if (ensure_weight_copy_pool(backend, stride)) {
+            n_pools++;
+        }
+    }
+    if (n_pools > 0) {
+        LLAMA_LOG_INFO("%s: reserved %zu host-weight slot pool(s), %.1f MiB total, before the KV/compute allocations\n",
+                __func__, n_pools, (double) n_pools*stride*weight_copy_pool::n_slots/(1024.0*1024.0));
+    }
 }
 
 // create the device-side shadow copies of the host MoE router weights (see llama_model::moe_router_dev).

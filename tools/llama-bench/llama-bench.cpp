@@ -1332,7 +1332,10 @@ struct cmd_params_instance {
         // not enough: with n_outputs_max = 0 it still defaults to n_batch and reserves a
         // 1.2 GiB logits tensor. llama-cli/server already set it from the output limits.
         // embeddings output every token, so they keep the full reserve.
-        if (!embeddings) {
+        // LLAMA_BENCH_RESERVE_FULL=1 restores the old worst-case reservation (n_batch
+        // output rows) for A/B measurements; default is off.
+        static const bool reserve_full = getenv("LLAMA_BENCH_RESERVE_FULL") != nullptr;
+        if (!embeddings && !reserve_full) {
             cparams.n_outputs_max = 1;
         }
         cparams.n_outputs_max_per_seq = 1;

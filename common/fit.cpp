@@ -715,16 +715,21 @@ static void common_params_fit_impl(
 
         std::vector<int64_t> ret;
         ret.reserve(nd);
+        // the runtime reserves the slots eagerly when the largest graph can reach the
+        // host-weight op-offload threshold (see llama_context::init_weight_copy_pools)
+        const uint32_t n_ubatch = cparams->n_ubatch == 0 ? cparams->n_batch :
+            std::min(cparams->n_batch, cparams->n_ubatch);
+        const bool slots_needed = cparams->op_offload && n_ubatch >= 32 && hp_nex > 0;
         for (size_t id = 0; id < nd; id++) {
             int64_t mem = dmd_nl[id].mb.total();
             // the weight-copy rotation slots (n_slots x the largest host "_exps" tensor) hold the expert
             // uploads of layers whose experts stay in host memory while the device computes the rest of
-            // the layer. they are allocated lazily at the first expert upload, so the breakdown measured
-            // above does not include them. the layer search only runs for placements that keep experts in
-            // host memory, so every device that hosts layers of such a model needs the pool - under-
-            // reserving it lands on the WDDM paging cliff (measured: expert uploads collapse from
-            // ~4.4 GB/s to ~1.4 GB/s once the slots are paged out), over-reserving only costs headroom.
-            if (hp_nex > 0 && dmd_nl[id].max_exps_bytes > 0 && ngl_per_device[id].n_layer > 0) {
+            // the layer. they are reserved before the KV/compute buffers, but the no_alloc measurement
+            // context cannot allocate them, so charge them here. only a device that hosts at least one
+            // partial layer (n_part) gets the pool; under-reserving it lands on the WDDM paging cliff
+            // (measured: expert uploads collapse from ~4.4 GB/s to ~1.4 GB/s once the slots are paged
+            // out), over-reserving only costs headroom.
+            if (slots_needed && dmd_nl[id].max_exps_bytes > 0 && ngl_per_device[id].n_part > 0) {
                 mem += 3 * dmd_nl[id].max_exps_bytes;
             }
             ret.push_back(mem);

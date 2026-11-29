@@ -12,7 +12,7 @@
 |---|---|---|---|---|
 | P0-1 | worst-case reserve 按 `n_outputs_max` 预留 LM head | `llama-context.cpp:860,1090,345` | CLI 安全；llama-bench 多预留 1.9 GiB | **已实测 + 已修** |
 | P0-2 | host-weight 槽池延迟分配、脱离记账、每 context 一份 | `llama-context.cpp:3157+`、`common/fit.cpp:716` | 408–486 MiB 落在 WDDM 换页区 | 静态确认 |
-| P0-3 | `copy_experts` 的 used 掩码按 ids 指针缓存 | `llama-context.cpp:3417` | 图复用时漏上传专家（错误输出） | 静态确认 |
+| P0-3 | used 掩码按 ids 指针缓存 | `llama-context.cpp:3417` | 已由每次图计算的 `copy_experts.reset()` 限定作用域（上游 `6753a033f`） | **非缺陷（复核）** |
 | P0-4 | `weight_slot` 在槽池接受前赋值 | `ggml-backend.cpp:1843,2185` | 回退路径的 WAR 竞争 | 静态确认 |
 | P1-1 | router 设备阈值 64 vs offload 阈值 32 | `llama-graph.cpp:2378`、`ggml-vulkan.cpp:17595` | 32–63 token 三态区间未测且双输 | 静态确认 |
 | P1-2 | PP 非权重跨后端拷贝回退到 host 级 drain | `ggml-backend.cpp:2243` | 长 ctx 敏感 | 静态确认 |
@@ -88,40 +88,48 @@ cparams.n_outputs_max_per_seq = 1;
 
 ---
 
-## 2. P0-2：host-weight 轮转槽池的分配时机与记账
+## 2. P0-2：host-weight 轮转槽池的分配时机与记账（已处理，A/B 见 §9）
 
-`src/llama-context.cpp:3157` `sched_alloc_weight_copy()`：
+`src/llama-context.cpp:3157` `sched_alloc_weight_copy()`。**实测后的机制修正**：
 
-- 第一次 host-weight 拷贝（第一个 PP 图）时才 `ggml_backend_buft_alloc_buffer(stride × 3)`。此刻 KV cache、compute buffer 均已分配，**槽池落在显存分配顺序的末尾**——WDDM 预算边缘最先进入分页区。R7 观测的“上传 4.4 → 1.4 GB/s、warmup 29–33 s”与该机制一致。
-- 槽池不属于 gallocr，常规显存分解看不到；只有 auto-fit 的 `common/fit.cpp:716-729` 会补 `3 × max_exps_bytes`。而推荐配置是手写 `-ncmoe`，不会跑 fit。
-- 每 **context** 一份：MTP 时 target 与 draft 各一个 context。当 MTP head 的专家也在 host（`-cmoe` / `-ncmoe 41`，bench 基线）时，draft 的 catch-up 预填充同样会建第二个池，而 estimator 只记一次。
-- 尺寸：Q4_K_XL 单个 `_exps` ≈162 MiB → 486 MiB；IQ4_XS ≈136 MiB → 408 MiB。
+- lazy 路径并不是“第一次真实 PP”才分配：`sched_reserve()` 的 PP 图（`n_tokens = min(n_ctx, n_ubatch)`）本身包含 host-weight 拷贝，因此槽池在 **context 构造期间**、`graph_reserve` 的 split 阶段分配。顺序是：
+  `模型权重 → output buffer → KV cache → [PP split: 槽池] → gallocr compute buffer`。
+  所以它并非“最后一个分配”，但确实在 **KV 之后**；KV 会随 `-c` 增长（16k q8 ≈ 0.67 GiB），是先于槽池提交的大块。
+- 本次改为 eager：`init_weight_copy_pools()` 在 `init_moe_router_shadows()` 之后、output/KV/compute 之前分配（`llama-context.cpp:521` 附近），顺序变为
+  `模型权重 → 槽池 → output → KV → compute`。`LLAMA_MOE_EAGER_SLOTS=0` 可回退到 lazy 做 A/B。
+- **槽池尺寸按“本 placement 的 host 专家最大张量”计算**，不是固定值：
+  - `-ncmoe 41`（全部专家 host）：最大单张量 210 MiB（层的 q5_K down）→ **630 MiB**；
+  - `-ncmoe ≤33`：210 MiB 的层（34/38/39）在 GPU 上，host 最大为 176 MiB → **528 MiB**。
+  文档此前写的 486 MiB 是层平均值的估计，低于实际池大小；层的专家实际是 464–562 MiB（取决于该层 down 是 q4_K 还是 q5_K）。
+- 槽池不属于 gallocr，常规显存分解看不到。auto-fit 的 `common/fit.cpp:716-729` 会补 `3 × max_exps_bytes`；
+  本次把条件从“设备上有任何层”收紧为 **`op_offload && n_ubatch ≥ 32 && n_part > 0`**（只有真正有 host 专家溢出的设备才需要）。
+- 每 **context** 一份：MTP 时 target 与 draft 各一个 context。当 MTP head 的专家也在 host（`-cmoe` / `-ncmoe 41`）时，draft 的 catch-up 预填充会建第二个池；推荐配置 `-ncmoe 33` 下 MTP block 的专家在 GPU，draft 不需要池。
 
-建议：
+第一性原理：槽池是上传流的 3 级双缓冲，作用是把 copy(i) 的等待从“紧邻前一 compute”放宽到“3 个 split 之前”，换来上传/计算重叠（2 槽实测 643 vs 3 槽 674 t/s PP）。它是**真实的工作集**，不能靠“晚点分配”消除；能做的只有：
 
-1. 在 context 初始化早期（KV/compute 之前）显式分配并打印；或纳入 scheduler 的分配/记账。
-2. 多 context 共享一个池（draft 与 target 同设备时可共用）。
-3. 至少在 `common_context_params_to_llama` / CLI 层给出 “slots + KV + compute + reserve” 的总账。
+1. **让分配顺序确定、成本可见**（本次 eager + 日志 + fit 记账）；
+2. **不要用看不见的 630 MiB 去做放置决策**（长 ctx 下的 `-ncmoe` 必须把它算进去）；
+3. 多 context 共享/减少槽数是后续可选项（2 槽省 210 MiB，但 PP −4.6%，不划算）。
+
+本次实现：`llama_context::init_weight_copy_pools()`、`weight_copy_slot_stride()`、`ensure_weight_copy_pool()`；lazy 路径保留作为兜底；MTP context 只扫描 NextN 层；fit/measurement（`no_alloc`）context 的临时分配保留，以维持 estimator 口径。日志：
+
+```
+ensure_weight_copy_pool: weight copy slots on Vulkan1: 176.0 MiB x 3 (total 528.0 MiB)
+init_weight_copy_pools: reserved 1 host-weight slot pool(s), 528.0 MiB total, before the KV/compute allocations
+```
+
+A/B 结果（eager vs lazy，同一 `-d 6000 -p 10000` 工况）见 §9。若 eager 中性，则它的价值是“确定性与记账”；若为负，则回退默认 lazy。
 
 ---
 
-## 3. P0-3：used 掩码按 ids 张量指针缓存的失效
+## 3. P0-3：used 掩码按 ids 张量指针缓存（复核结论：**非缺陷**）
 
-`src/llama-context.cpp:3417`：
+初始静态分析（保留于此作为教训）：`src/llama-context.cpp:3417` 只用 ids **指针**判断是否重算 used 掩码；图复用时同一 ids 张量对象会在多个 ubatch 间重复使用而内容已变，单层 MTP 图在 `32..127` token 的 catch-up 上可能沿用旧掩码而漏上传专家。
 
-```cpp
-if (ids != st.ids || (int64_t) st.used.size() != n_expert) { ... 重新计算 ... }
-```
+**复核**：`llama_context::graph_compute()` 在每次图计算前调用 `copy_experts.reset()`（`src/llama-context.cpp:3135`，上游 `6753a033f` "ggml: refactor selective expert copying to user code"）。因此缓存的作用域就是一个 ubatch 图（其所有 split），跨 graph/ubatch 必然失效；单层 MTP 图的复用也被覆盖。**无需修改**。
 
-`st.ids` 是**指针**。图复用时（`llama-context.cpp:1841`），同一 ids 张量对象会在多个 ubatch 之间重复使用，但内容已变。
-
-- 40 层 target 图：本层 ids ≠ 上一层 ids，天然绕过。
-- **MTP draft context 的图只有一个 MoE 层**（`src/models/qwen35moe.cpp:640` 的 `graph_mtp` 只建 MTP block）。当 MTP head 专家在 host（`-cmoe`/`-ncmoe 41`）、且预填充 catch-up 的 ubatch 在 `32..127` token 时：
-  - `ids->ne[0] × ids->ne[1] < 4 × n_expert`（1024），走“读回 ids + 部分 used 掩码”；
-  - 下一个同尺寸 ubatch 复用同一 ids 指针 → 沿用上一条的掩码 → **漏上传专家** → 输出错误。
-- `≥128` token 时走 all-used 路径，掩码恒真，只会多传不会漏传，所以 `-ub 2048` 一直未暴露。
-
-建议：缓存键加入“图执行序号/ubatch 序号”，或在每次图计算入口清空；也可在非 all-used 路径不做跨调用缓存（同图内的重复调用收益很小）。
+- 保留该 reset 是正确性的前提；若未来移动/删除它，上述失效模式会重新出现。header 里已有 “reset before each graph compute” 的注释。
+- 教训：静态审计必须检查状态的生命周期，而不只看缓存键本身；这次误报已从修复清单移除。
 
 ---
 
@@ -206,12 +214,12 @@ if (pooled != NULL) { ... } else { /* 普通 galloc 拷贝 */ }
 |---|---|
 | KV（q8_0，16k，40 层） | ≈ 0.67 GiB |
 | compute buffer（真实 CLI 路径，n_outputs=1） | ≈ 0.30 GiB |
-| host-weight 槽池（3×162 MiB） | ≈ 0.49 GiB |
-| GPU 常驻专家（7 层 × 486 MiB） | ≈ 3.32 GiB |
+| host-weight 槽池（3×host 最大专家张量；`-ncmoe 33` 时为 176 MiB） | ≈ 0.52 GiB |
+| GPU 常驻专家（layer 33–39：464–562 MiB/层） | ≈ 3.4–3.6 GiB |
 | 非专家权重 + 输出头 + router shadow | ≈ 2.0–2.4 GiB |
-| **合计** | **≈ 6.8–7.2 GiB** |
+| **合计** | **≈ 6.9–7.3 GiB** |
 
-8 GiB 卡在 WDDM 下的有效预算约 6.5 GiB。**主要可回收项是 P0-2 的 0.49 GiB 槽池（分配时机）**；bench 的 1.9 GiB 预留只影响测量，不影响 CLI。要让 `-c 16384` 下的 `-ncmoe` 再降 1–2 层，优先处理槽池的提前分配/记账，其次才是 KV/权重量化。
+8 GiB 卡在 WDDM 下的有效预算约 6.5 GiB。槽池的 0.52 GiB 恰好约等于一层专家的成本：它不是“浪费”，而是上传管线的必需工作集；把它提前分配只能改变换页顺序，不能增加预算。真正能多放一层的手段是减少总工作集（KV/权重量化、2 槽换 176 MiB 但 PP −4.6%、或 `-ncmoe` 放置）。bench 的 1.9 GiB 预留只影响测量，不影响 CLI。
 
 ---
 
@@ -243,12 +251,96 @@ compute buffer 的数字是确定性的；pp t/s 的 601–647 差异是笔记�
 ### 9.3 本次改动
 
 1. 删除仓库垃圾：5×`apply-*.ps1`、`common/speculative.cpp.bak`（`git rm`）。
-2. `tools/llama-bench/llama-bench.cpp`：非 embedding 模式下 `cparams.n_outputs_max = 1`（与已有 `n_outputs_max_per_seq = 1` 配套），使 bench 的显存预留与 CLI/server 一致；`-embd 1` 保留完整预留。
-3. 本文档。
+2. `tools/llama-bench/llama-bench.cpp`：非 embedding 模式下 `cparams.n_outputs_max = 1`（与已有 `n_outputs_max_per_seq = 1` 配套），使 bench 的显存预留与 CLI/server 一致；`-embd 1` 保留完整预留；新增默认关闭的 `LLAMA_BENCH_RESERVE_FULL=1` 对照开关。
+3. P0-2：`llama_context::init_weight_copy_pools()` 在 context 初始化时、output/KV/compute 之前分配槽池；**MTP context 只扫描 NextN 层**（否则会为 target 的 trunk host 专家层在 draft 里白占一份池）；fit/measurement（`no_alloc`）context 仍经 lazy 路径临时分配一次池，以保持 estimator 的 `3×max_exps` 记账不重复；fit 记账收紧为 `op_offload && n_ubatch ≥ 32 && n_part > 0`。`LLAMA_MOE_EAGER_SLOTS=0` 可回退 lazy 做 A/B。
+4. `scripts/bench/bench_moe.py`：`find_tool` 兼容 VS 多配置的 `build/bin/<Config>/`；PPL 门用 scoop 的 Python 3.15.2 运行。
+5. 本文档。
 
-### 9.4 后续验证顺序
+### 9.4 P0-2 实现与长上下文重跑（2026-11-29）
 
-1. 用修复后的 `llama-bench` 重跑 `-c 16384 -p 10000` 的 `-ncmoe` 扫描，与 CLI 对比悬崖位置；确认 R7 的归因中 KV 与 reserve 各占多少。
-2. P0-2：把槽池改为 context 初始化时分配并纳入记账，复测长 ctx 上传 GB/s 与 `-ncmoe` 悬崖。
-3. P0-3/P0-4 修复后：`LLAMA_GRAPH_REUSE_DISABLE=0/1` 同 prompt 输出逐位对比；MTP + `-cmoe` + 小 ubatch 预填充复现。
-4. `bench_moe.py` 增加 MTP acceptance 下限与生产放置的 PPL 变体。
+**实现**（`src/llama-context.cpp`、`src/llama-context.h`、`common/fit.cpp`）：
+
+- `init_weight_copy_pools()` 在 context 构造时、output/KV/compute 之前分配槽池；`LLAMA_MOE_EAGER_SLOTS=0` 回退 lazy 做 A/B。
+- 只给“本 context 会运行、且非专家权重在设备上的 host 专家层”所在的 backend 建池；**MTP context 只扫描 NextN 层**（否则会为 target 的 trunk host 专家层白占 528 MiB）。
+- `weight_copy_slot_stride()` 统一计算 stride；`ensure_weight_copy_pool()` 是 eager/lazy 共用的分配入口；lazy 回调保留兜底。
+- fit 记账条件改为 `op_offload && n_ubatch ≥ 32 && n_part > 0`（此前是“设备上有任何层”）。
+- bench 增加默认关闭的 `LLAMA_BENCH_RESERVE_FULL=1` 对照开关（恢复到 `n_outputs_max = n_batch`）。
+
+**长上下文扫描**（`-p 10000 -d 6000 -n 0 -b 2048 -ub 2048 -ngl 99 -dev Vulkan1 -t 8 -fa on -ctk/-ctv q8_0 -lm none -r 1`，总上下文 ≈16k，修复后的 bench，eager 槽池）：
+
+| `-ncmoe` | pp10000 @ d6000 (t/s) | 备注 |
+|---:|---:|---|
+| 28 | 74.08 | 过预算区 |
+| 29 | 76.37 | 过预算区 |
+| 30 | 127.45 | 健康 |
+| 31 | 134.36 | 最好 |
+| 32 | 133.26 | 健康 |
+| 33 | 133.05 | 健康 |
+
+悬崖在 **29 → 30 之间**（≈1.7×）。槽池 528 MiB（176 MiB × 3），compute 351–355 MiB。
+
+**对照 1：只恢复 reserve 的旧行为**（`LLAMA_BENCH_RESERVE_FULL=1`，运行时仍是 1 行输出，compute 2291–2295 MiB）：
+
+| 配置 | 1 行 reserve | 全 reserve |
+|---|---:|---:|
+| ncmoe 31 @16k | 134.36 | **132.90** |
+| ncmoe 30 @16k | 127.45 | **127.95** |
+
+→ 1.9 GiB 的 reserve 即使在被测位置的**预算边缘**也几乎无影响：它是“分配但不读写”的冷内存，会被换出而不拖慢热工作集。**P0-1 是测量/记账问题，不是运行时性能问题。**
+
+**对照 2：eager vs lazy 槽池**（ncmoe 31 @16k）：
+
+| 槽池分配 | pp (t/s) |
+|---|---:|
+| eager（默认） | 134.36 |
+| lazy（`LLAMA_MOE_EAGER_SLOTS=0`） | 133.86 |
+
+→ 分配顺序同样中性。eager 的价值是确定性与显式记账（以及 MTP draft 不误分配），不是提速。
+
+**对 R7 归因的修正**：旧 bench 的 2× 塌陷来自 `test_prompt` 的**全输出运行时图**——每 pass 的热 logits 输出 buffer（`n_batch × n_vocab × 4` ≈1.24 GiB）与 2048 行 LM head 计算张量（≈1.24 GiB）。这两块是热工作集；reserve 的 1.16 GiB 是冷内存。修复后，同样 16k 的可用放置从旧记录的 ~30–31 降到 **29–30**。
+
+**对照 3：与 R7 同协议重跑**（`-p 10000 -n 0`，无 depth，auto ctx ≈10.4k，修复后的 bench）：
+
+| `-ncmoe` | 修复后 pp (t/s) | R7 旧 bench |
+|---:|---:|---:|
+| 30 | **228.47** | 125.5（塌陷） |
+| 31 | **256.49** | 259.6 |
+| 33 | **255.90** | “33 不再更好” |
+
+旧 R7 的 `30 → 31` 2.07× 塌陷消失：31/33 与旧值一致，30 从塌陷恢复。这与 16k 的 29→30 悬崖自洽——旧 bench 在 10.4k 下少约 2.5 GiB 热内存，等价于多一层。
+
+**端到端 CLI 10k**（`-ncmoe 33 -c 16384 -ub 2048 -lm none --spec-type draft-mtp --spec-draft-n-max 3 -f prompt-10k.txt`，`LLAMA_MOE_CPU_ROUTER=1`）：
+
+| 版本 | 槽池 | Prompt (t/s) | Generation (t/s) |
+|---|---|---:|---:|
+| 未含 MTP gate（误用未重链的 `llama.dll`） | target 528 + **draft 528** | 199.3 | **8.4** |
+| MTP gate + eager | target 528 only | 238.5 | 23.3 |
+| MTP gate + lazy | target 528 only | 238.5 | 23.3 |
+| MTP gate + eager（复测） | target 528 only | 238.0 | 23.6 |
+
+- `-ncmoe 33` 下 MTP block 的专家在 GPU，draft context **不应**建池。首次复测误用了未重链的 `llama.dll`（MTP gate 未编入），多出的 528 MiB 使 TG 从 ~23 掉到 **8.4**。教训：只构建 `llama-bench` 不会可靠地重链 `llama.dll`，改 `src/` 后必须显式构建 `llama-cli`/`llama-server` 目标并核对 DLL 时间戳。
+- eager vs lazy：23.3 vs 23.6 t/s（PP 238.5 vs 238.0）→ 分配顺序中性；保留 eager 作为确定性与记账手段。
+- `no_alloc` 的 fit/measurement context 会经 lazy 路径**临时**分配一次池（日志 0.01s 的 `ensure_weight_copy_pool`）。这是有意保留的：fit 的 estimator 额外加 `3×max_exps`，若池拷贝改走 galloc，compute 估算会把同一块内存重复计入。该分配在 fit 结束即释放，不影响运行时。
+- 同协议 `-n 256` 复测：PP **237.3**、TG **21.9**、acceptance **0.702** / mean len **3.10**。与 R7 的 27.9 的差异主要来自 acceptance/mean-len（文档短 prompt 为 0.85 / 3.53；长 prompt 的 acceptance 本身更低），而不是 eager/分配顺序（A/B 已证明中性）。长 ctx 下**没有塌陷**（相对 R7 前的 4.9 t/s）。
+- 三组 `-n 64/256` 结果（PP 237–238，TG 21.9–23.6）与文档 R7（PP 201.4，TG 27.9）在测量口径/热漂移/acceptance 范围内自洽；本次改动未引入 TG 回归。
+
+### 9.5 PPL 质量门（Q4_K_XL，按文件自身基线）
+
+命令：`python3 scripts/bench/bench_moe.py --only ppl --model F:\models\...\Qwen3.6-35B-A3B-UD-Q4_K_XL.gguf`（12 chunks × 512，`-lm none`）。
+
+| 配置 | PPL |
+|---|---:|
+| ppl-gpu-split | **6.7566** |
+| ppl-gpu-split-cache | **6.7566** |
+| ppl-cpu | **6.7451** |
+
+- gpu-split 与文档 R6 的 Q4_K_XL 基线 **6.7566 逐位一致**；cache 与 split 逐位一致（cache 不改变数值路径）；CPU vs GPU **−0.17%**（≤1% 门限）。
+- 脚本对 `baseline.json`（IQ4_XS 的 6.8903）报 FAIL，是模型文件不同所致；按 docs 的“换模型文件时按文件自身基线判定”规则，本次 **PASS**。
+- 附带修复：`bench_moe.py:find_tool` 支持 VS 多配置生成器的 `build/bin/Release/` 路径（此前直接 `missing tool`）。
+
+### 9.6 后续验证顺序
+
+1. P0-4：`weight_slot` 回退路径的 WAR 修复；标准 PPL/PP 回归（数值应逐位一致）。
+2. P0-3 经复核为非缺陷（§3），无需修改；保留 `copy_experts.reset()`。
+3. `bench_moe.py` 增加 MTP acceptance 下限与生产放置的 PPL 变体。
+4. 长 ctx 下用 `LLAMA_EXPERT_TRACE` / `GGML_VK_UPLOAD_TRACE` 复测槽池是否仍会被换页（本次只测了放置悬崖与分配顺序）。

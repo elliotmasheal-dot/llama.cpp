@@ -98,10 +98,15 @@ def sha256_file(path):
 
 def find_tool(build_dir, name):
     suffix = ".exe" if os.name == "nt" else ""
-    path = Path(build_dir) / "bin" / (name + suffix)
-    if not path.exists():
-        raise SystemExit(f"missing tool: {path} (build the project first)")
-    return str(path)
+    bin_dir = Path(build_dir) / "bin"
+    # multi-config generators (Visual Studio) put the tools in bin/<Config>/
+    candidates = [bin_dir / (name + suffix)]
+    for config in ("Release", "RelWithDebInfo", "MinSizeRel", "Debug"):
+        candidates.append(bin_dir / config / (name + suffix))
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    raise SystemExit(f"missing tool: {candidates[0]} (build the project first)")
 
 
 def run(cmd, timeout=3600):

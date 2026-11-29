@@ -65,6 +65,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | R5 2026-11-25 | 大拷贝区轮转槽（应用侧 3 槽 ping-pong） | pp2048 537 → **672–676**（+25%）；探针上限 678；TG 无回归；PPL 逐位一致 |
 | R6 2026-11-25 | TG：Q4_K_XL 文件 + presync 合并同步 + Q4H head | TG 短prompt 31 → **39–40**（+27%），真实prompt 22.9 → 29.5；pp2048 672→655.8（−2.5%）；PPL 6.8131/6.7566（好于基线 6.8903） |
 | R7 2026-11-25 | 长prompt塌陷定位（WDDM 显存悬崖）+ 工况配置 | 10k prompt MTP：PP 56.7 → **201.4**（3.6×），TG 4.9 → **27.9**（5.7×）；PPL 6.7502 PASS |
+| R8 2026-11-29 | bench 口径修正（全输出 / reserve）+ P0-2 槽池与 MTP gate | 10.4k ncmoe30 **125.5 → 228.5**；16k 悬崖 **29→30**；reserve 冷分配与 eager/lazy 均中性；draft 误分配修复 TG **8.4 → 23.3** |
 
 **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
@@ -74,6 +75,9 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 ③ **`LLAMA_MOE_CPU_ROUTER=1` 消每层路由下传同步点**：短 ctx 下曾测微亏（30.6 vs 31.6），但那是在显存过载区的读数；健康档下短 ctx 无代价（27.8 vs 27.9），长 ctx 下 TG +37%（20.3 → 27.9），代价是 PP −15%（238 → 201，路由小算子在 CPU 多花时间）。verify 轮内的 ping-pong 同步等待本质是 **RAW 物理成本随在飞 GPU 工作量（即 ctx）放大**，减同步点数是唯一杠杆。
 **修复后 10k 工况 = 短 prompt 水平**（TG 27.9 vs 28.4），MTP 在长 ctx 下重新成立（无 MTP 同工况 16.1）。
 **稳定性警告**：`-ncmoe 31 + -c 12288` 与 `-ncmoe 31 + -c 16384 + router` 两次触发 `vk::Queue::submit: ErrorDeviceLost`（驱动级崩溃，复现见 build/adhoc-10k/run-S2/S3*.log）——悬崖边缘的显存配置会掉进驱动 bug，不要贴边调参；ncmoe 33 稳定。
+
+**R8（2026-11-29，bench 口径修正 + P0-2）**：① **R7 的 bench 塌陷归因修正**。旧 `llama-bench:test_prompt` 在 PP 时把全部 token 标为 output：每 pass 额外计算 2048 行 LM head，并保留 `n_batch×n_vocab×4 ≈ 1.24 GiB` 的**热** logits 输出 buffer；同时 worst-case reserve 按 `n_batch` 预留 1.16 GiB（**冷**，分配后不读写）。修复（`test_prompt` 只输出最后一行 + `n_outputs_max=1`）后：10.4k 协议 ncmoe 30 **125.5 → 228.5**（31 256.5，与旧值一致）；16k（d6000+p10000）悬崖从旧记录 ~30–31 移到 **29→30**（28/29: 74/76；30–33: 127–134）。单独恢复 1.9 GiB reserve 在 ncmoe 30/31 上无差异（127.95 vs 127.45；132.90 vs 134.36）→ **reserve 是记账问题，R7 的 bench 2× 塌陷来自热 logits/LM head，不是 slot 分配时机**。② **P0-2**：槽池在 context 初始化、output/KV/compute 之前分配（`LLAMA_MOE_EAGER_SLOTS=0` 回退 lazy，lazy 仍兜底）；**MTP context 只扫描 NextN 层**——否则 draft 会为 target 的 trunk host 专家层再建一份 528 MiB 池，实测 10k TG **8.4 → 23.3**；eager/lazy 在 16k bench（134.36 vs 133.86）与 10k CLI（23.6 vs 23.3）均中性；fit 记账收紧为 `op_offload && n_ubatch≥32 && n_part>0`。槽池实际 **528 MiB**（Q4_K_XL，ncmoe≤33；最大 host 单张量 176 MiB×3）/ **630 MiB**（-cmoe/41；210×3）——文档此前 486 MiB 偏低。③ 10k CLI 复核：PP 237–238、TG 21.9–23.6（acceptance 0.70–0.75 / mean 3.10–3.26），与 R7 的 27.9 差异主要来自 acceptance/mean-len，长 ctx 无塌陷。④ PPL 门（Q4_K_XL 本文件口径）：gpu-split **6.7566** / cache **6.7566**（逐位一致）/ CPU **6.7451**（−0.17%），PASS；cache 不改变数值路径。P0-3（used 掩码按 ids 指针缓存）经复核为上游 `copy_experts.reset()` 已限定在单图内，**非缺陷**。详见 `analysis/05-perf-logic-audit.md`。
+
 否决：`LLAMA_MOE_CACHE_WITH_MTP=1`（绕过 MTP 自动禁 cache，代码已留 env 门控）：448 MiB 池被 verify 批打穿（4 token×8 选择 ≈28-32 个不同专家/层/轮 vs ~8 槽，逐层 ids 回读+全管线排空），10k 实测 TG 4.05 vs 4.9、PP 27.6 vs 56.7，纯负。
 
 **R1**：MTP 下 `--moe-cache-mib` 纯负收益（19.1→17.2/12.8），已在 common 层"投机时自动禁用"。

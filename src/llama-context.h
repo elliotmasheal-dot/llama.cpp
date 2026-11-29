@@ -323,6 +323,17 @@ private:
     // create the device-side shadow copies of the host MoE router weights, see llama_model::moe_router_dev
     void init_moe_router_shadows();
 
+    // create the host-weight copy slot pools before the KV/compute allocations, for the
+    // backends that will upload host experts (see sched_alloc_weight_copy)
+    void init_weight_copy_pools();
+
+    // the slot stride for host-weight copies: the largest host "_exps" tensor, rounded up
+    // to 64 KiB; at_least covers a specific source tensor (the lazy path)
+    size_t weight_copy_slot_stride(size_t at_least) const;
+
+    // allocate the 3-slot pool for a backend if it does not exist yet; false on failure
+    bool ensure_weight_copy_pool(ggml_backend_t backend, size_t stride);
+
     // ggml_backend_sched realloc callback, counts and traces the graph reallocations of this context
     static void sched_graph_realloc(ggml_backend_sched_t sched, ggml_cgraph * gf, bool backend_ids_changed, bool graph_size_changed, void * user_data);
 
