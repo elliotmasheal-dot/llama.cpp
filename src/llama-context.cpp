@@ -930,6 +930,27 @@ void llama_context::sched_reserve() {
         }
     }
 
+    if (getenv("LLAMA_RESERVE_TOP")) {
+        // debug: show the largest tensors of the reserved graph
+        ggml_cgraph * gf = get_gf_res_reserve()->get_gf();
+        std::vector<ggml_tensor *> ts;
+        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+            ggml_tensor * t = ggml_graph_node(gf, i);
+            const bool view_op = t->op == GGML_OP_VIEW || t->op == GGML_OP_RESHAPE ||
+                                 t->op == GGML_OP_PERMUTE || t->op == GGML_OP_TRANSPOSE;
+            if (!view_op && t->data == nullptr && !(t->flags & GGML_TENSOR_FLAG_INPUT)) {
+                ts.push_back(t);
+            }
+        }
+        std::sort(ts.begin(), ts.end(), [](const ggml_tensor * a, const ggml_tensor * b) {
+            return ggml_nbytes(a) > ggml_nbytes(b);
+        });
+        for (size_t i = 0; i < std::min<size_t>(ts.size(), 25); ++i) {
+            LLAMA_LOG_INFO("reserve-top: %8.2f MiB  %-20s %s\n", ggml_nbytes(ts[i])/1024.0/1024.0,
+                    ggml_op_desc(ts[i]), ts[i]->name);
+        }
+    }
+
     for (size_t i = 0; i < backend_ptrs.size(); ++i) {
         ggml_backend_t             backend = backend_ptrs[i];
         ggml_backend_buffer_type_t buft    = backend_buft[i];
@@ -2927,6 +2948,13 @@ uint32_t llama_context::graph_max_nodes() const {
         res += 32u*model.hparams.n_layer_all;
     }
 
+    // the GEMM prefill attention unrolls a loop over query blocks (see llm_graph_context::build_attn_gemm_prefill)
+    {
+        const char * e = getenv("LLAMA_ATTN_GEMM_BLOCKS");
+        const int64_t blocks = e ? atoll(e) : 16;
+        res += (uint32_t) (model.hparams.n_layer_all * (blocks * 16 + 16));
+    }
+
     // every sampler builds n_outputs_max_per_seq chains, see llm_graph_context::build_sampling
     for (const auto & [seq_id, sampler] : sampling.samplers) {
         res += llama_sampler_backend_n_nodes(sampler) * cparams.n_outputs_max_per_seq;
@@ -3038,6 +3066,8 @@ ggml_cgraph * llama_context::graph_reserve(
     const auto gparams = graph_params(res, ubatch, mctx, ctx_type_to_graph_type(cparams.ctx_type));
 
     res->reset();
+    // this graph is only built to size the buffers - never executed
+    res->is_reserve = true;
 
     auto * gf = model.build_graph(gparams);
 

@@ -24,6 +24,14 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 10k prompt：PP **201.4**（基线 56.7，3.6×）、TG **27.9**（基线 4.9，**5.7×**，恢复到短prompt 水平）；短prompt 同配置 PP 217 / TG 27.8（无回归）；PPL **6.7502** PASS（−0.09% vs 6.7566）。
 纯 PP 变体（去掉 `LLAMA_MOE_CPU_ROUTER=1`）：PP **238.2** / TG 20.3。`-ub 4096` 与 2048 持平（PP 已到管线瓶颈）。
 
+**长 prompt + 256K ctx（R9，10k prompt 实际工况）**：
+
+```
+-ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none -c 262144 -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 3 -ub 2048      # + LLAMA_MOE_CPU_ROUTER=1 提升长 ctx TG
+```
+PP **707**（无 MTP，Q4_K_XL）/ **557**（MTP）；TG **28.3**（MTP，acceptance 0.78）。KV 自动切到 host-visible（2720 MiB，零显存）；q4 KV 时留在显存（ncmoe 38：PP 564 / TG 27.3）。16K ctx 同 prompt：PP 563 / TG **30.7**。注意 GEMM 预填充路径的 reserve 比 FA 大约 ~0.4 GiB（256K 下由 host KV 抵消），中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定）。
+
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
 ```
@@ -51,7 +59,8 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 - decode 每轮（Q4_K_XL@30+MTP，R6 实测 ~95 ms）：CPU 专家 matmul ~33 ms（带宽受限，见上）、GPU↔CPU 握手 ~23 ms（30 层 × 全设备同步读回；GPU 注意力等待 ~8 ms 是物理下限）、logits head **~7.5 ms**（Q8_0 540 MB × 3 pass @ 215 GB/s 跑满带宽——XL 配置的代价，Q4H 变体压到 ~3.6 ms）、MTP draft host 侧 ~2.8 ms/pass（ctx_dft 独立 scheduler）、GPU 计算 ~6 ms。VK 节点录制仅 ~0.2 ms/图（融合已覆盖，非瓶颈；偶发慢值是 WDDM 驱动锁与在飞 GPU 工作的争用，与 GPU 执行重叠）。
 - 乒乓明细（L2 trace，含 trace 本身 ~40-100 µs 虚增）：`attn_post_norm` 16 KB ≈600 µs（含等 GPU 本层 ~200 µs + WDDM submit/fence ~350 µs）、`ffn_moe_topk` ~110 µs、`ffn_moe_down` 回传 ~25 µs（异步 ring，无同步）。
 - PP 每 pass 上传 ~10–17 GiB 专家（大 ubatch 下 256 专家全命中）。裸 H2D DMA 13.2 GB/s；应用内 ~4.4 GB/s（并发 compute 时的实际上限，见 R5）。**R5 之后 PP 是 compute-bound**：单 pass ≈3.0 s = ~5.0 TFLOPS（FP16 峰值 7.2 的 69%），上传 2.27 s 已完全被隐藏（上传字节 +46% 只慢 3%）。
-- **长 prompt PP 标度（R7，ncmoe 33 健康档实测）**：pass 数 = ⌈n_tokens / n_ubatch⌉，是纯算术切分不是物理约束。实测 `每 pass = C + A×KV位置`，C ≈ 0.73 s（固定成本：专家上传管线 + 非 attention 计算），A ≈ 0.6 ms/千位置：pp2048 650.5 / pp4096 469.5 / pp6144 366.8 / pp10000 259.2，拟合残差 <3%。即 10k 的 38.6 s 中 **~90% 是 attention 的 O(n²) 增长（模型数学本身），pass 数本身只贡献 ~9%**（5×0.73 s）；把 ubatch 提到 10k 换单 pass 的理论上限收益 ≤10%，还要 5× 的激活显存。ub 4096 实测与 2048 持平（238.1 vs 238.2）——固定成本早已被计算隐藏，摊薄已到头。
+- **长 prompt PP 标度（R7，ncmoe 33 健康档实测；R9 已推翻其归因）**：pass 数 = ⌈n_tokens / n_ubatch⌉，是纯算术切分不是物理约束。实测 `每 pass = C + A×KV位置`，C ≈ 0.73 s，A ≈ 0.6 ms/千位置：pp2048 650.5 / pp4096 469.5 / pp6144 366.8 / pp10000 259.2。R9 的逐算子计时证明 **A 这一项就是 FA 预填充内核**（~310 GFLOPS 上限），不是"模型数学的 O(n²) 不可动"——换成 GEMM 注意力后同协议 pp2048@d8192 160 → **674**、pp10000 **256 → 701**。结论修正：长 ctx PP 的主成本是**FA 内核效率**，pass 数/上传摊销不是杠杆（ub 4096 vs 2048 在 R7 已持平；R9 下大 ubatch 反而挤占显存）。
+- **FA 预填充 = 专门的慢路径**：`test-backend-ops perf -o FLASH_ATTN_EXT` 显示所有 hsk/f16-q8 组合都封顶 ~310 GFLOPS（nb≥128），与 tile 参数（Br/Bc/row_split/shmem staging）无关；瓶颈是每 8 行的 K/V 全局重复读（row_split=4 × GQA 8）而不是 FMA。decode 形状（nb≤8）走 MMQ 整数点积路径，10k KV 时 ~1.5 ms/层。
 - 带宽探针 `tools/bw/vk_bw.exe`：H2D 13.2 / memcpy page→BAR 14.8 / BAR→page 0.2 GB/s（不可用）；dGPU 的 host-visible 堆在系统内存上，staging **零显存成本**。
 
 ## 3. 各轮结果
@@ -66,6 +75,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | R6 2026-11-25 | TG：Q4_K_XL 文件 + presync 合并同步 + Q4H head | TG 短prompt 31 → **39–40**（+27%），真实prompt 22.9 → 29.5；pp2048 672→655.8（−2.5%）；PPL 6.8131/6.7566（好于基线 6.8903） |
 | R7 2026-11-25 | 长prompt塌陷定位（WDDM 显存悬崖）+ 工况配置 | 10k prompt MTP：PP 56.7 → **201.4**（3.6×），TG 4.9 → **27.9**（5.7×）；PPL 6.7502 PASS |
 | R8 2026-11-29 | bench 口径修正（全输出 / reserve）+ P0-2 槽池与 MTP gate | 10.4k ncmoe30 **125.5 → 228.5**；16k 悬崖 **29→30**；reserve 冷分配与 eager/lazy 均中性；draft 误分配修复 TG **8.4 → 23.3** |
+| R9 2026-11-29 | 长 ctx PP：GEMM 预填充注意力替换 FA + host-visible KV | pp2048@d8192 **160 → 674**（4.2×）；pp10000 **256 → 701**；256K ctx/10k prompt **PP 707**（无 MTP）/ 557（MTP）；PPL 逐位一致；TG 28.3（256K）/ 30.7（16K） |
 
 **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
@@ -75,6 +85,20 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 ③ **`LLAMA_MOE_CPU_ROUTER=1` 消每层路由下传同步点**：短 ctx 下曾测微亏（30.6 vs 31.6），但那是在显存过载区的读数；健康档下短 ctx 无代价（27.8 vs 27.9），长 ctx 下 TG +37%（20.3 → 27.9），代价是 PP −15%（238 → 201，路由小算子在 CPU 多花时间）。verify 轮内的 ping-pong 同步等待本质是 **RAW 物理成本随在飞 GPU 工作量（即 ctx）放大**，减同步点数是唯一杠杆。
 **修复后 10k 工况 = 短 prompt 水平**（TG 27.9 vs 28.4），MTP 在长 ctx 下重新成立（无 MTP 同工况 16.1）。
 **稳定性警告**：`-ncmoe 31 + -c 12288` 与 `-ncmoe 31 + -c 16384 + router` 两次触发 `vk::Queue::submit: ErrorDeviceLost`（驱动级崩溃，复现见 build/adhoc-10k/run-S2/S3*.log）——悬崖边缘的显存配置会掉进驱动 bug，不要贴边调参；ncmoe 33 稳定。
+
+**R9（2026-11-29，长 ctx PP：GEMM 预填充注意力 + host-visible KV）**：
+
+① **瓶颈定位（实测，非推断）**。`test-backend-ops` 微基准：Vulkan FA 在所有预填充形状上都只有 **~310 GFLOPS**（hsk 96/192/256/576、f16/q8、nb≥128 一致），而 `MUL_MAT` 同机 3–9.5 TFLOPS。按因果掩码折算有效算力 ~0.16 TFLOPS，比 matmul 低一个数量级以上。按算子计时（`GGML_VK_PERF_LOGGER`，需本轮的 15637 处修复，见下）在 2048t@d8192 的图上：**FA 16.4 s / 总 28.4 s = 58%**；每个 2048-token pass 在 kv=8192 时 FA 单独 838 ms/层。深度扫描（p=2048 固定、只变 d）：d0 646.9 / d4096 256.8 / d8192 159.6 / d12288 116.1 —— 每 2048 位置多花 ~1.2 s **纯粹是 10 层 FA**，与上传无关（上传量恒定）。
+
+② **实现**：预填充阶段用常规 matmul 原语做注意力（`build_attn_gemm_prefill`，`src/llama-graph.cpp`）。query 按块（QB≈n_tokens/16，分数缓冲预算 16M f32）切成多次 `MUL_MAT`，因果掩码**在图中生成**（`ARANGE` 列位置 + 位置输入 → `STEP`/`SCALE_BIAS` → 0/−1e30），因此不再有 `[n_ctx, n_ubatch]` 的稠密掩码输入（256K 下省 1 GiB 设备内存 + 1 GiB host）。PV 需要 V^T：量化张量不能进 matmul 的转置位，且后端只支持 quant→f32 的 CPY（Vulkan 无 dequant→f16 管线），故 K/V 先 `CPY` 反量化成 f32 再做 GEMM；K 直接反量化比用 q8 权重快 **2.3×**（741 vs 320 t/s，q8 权重+GQA 广播走慢路径）。启用条件：`n_tokens≥512 && n_kv≥4096 && 单序列 && 位置连续 && 无 alibi/sink/softcap && KV 单元按其位置紧排`（否则回退 FA，decode 永远走 FA）。reserve 图用 `LLAMA_KV_RESERVE_CAP`（默认 12288）限制 n_kv，避免按 n_ctx 展开；`graph_max_nodes` 相应加上块循环的节点预算。
+
+③ **实测（Q4_K_XL，q8 KV，ncmoe 33）**：pp2048@d0 **649.6**（与改前 650.5 持平，n_kv<4096 走 FA）、pp2048@d4096 **257 → 757**、pp2048@d8192 **160 → 674**、pp10000 **256 → 701**（2.7×）。**256K ctx + 10k prompt**：无 MTP **PP 706.7**；MTP（n_max3）PP 557 / TG 28.3（acceptance 0.78，mean 3.26）。16K ctx 同 prompt + `LLAMA_MOE_CPU_ROUTER=1`：PP 563 / **TG 30.7**（router 在长 ctx 下 +13%，短 ctx 的中性结论不变）。
+
+④ **256K 显存**。q8 KV 在 256K 是 2720 MiB（10 层 × 2 kv head × 256 dim），加 draft ctx 512 MiB。WDDM 下"设备可见 + host-visible"共享同一预算（实测 ~7378 MiB 空闲，设备 6.68 GiB + host 2.38 GiB 即触发换页）：256K + MTP + 全部 host 专家贴边 OOM。为此新增 **host-visible 设备缓冲类型**（`ggml_backend_vk_host_visible_buffer_type`，`HOST_VISIBLE|HOST_COHERENT` 且**排除** device-local 堆，否则 ReBAR 会把它分到显存；shader 可直接经 PCIe 访问）。KV 超过设备内存 1/4 时自动启用（`LLAMA_KV_HOST_MEM=0/1` 强制），释放 ~3.2 GiB 显存。代价：decode 每轮多读 ~109 MB KV（~8 ms），q8 host 比 q4 device 的 TG 略低（28.3 vs 27.3 内互见）。
+
+⑤ **质量**：bench PPL（c=512，12 chunks）**6.7566 / 6.7566 / 6.7451 逐位一致**；预填充形状 PPL（c=4096，1 chunk）GEMM **4.8789** vs FA **4.8778**（+0.02%）；`LLAMA_MOE_CPU_ROUTER=1` 同口径 PPL 不变（4.8789）；MTP acceptance 与改动前同档（0.78 / 3.26）。
+
+⑥ **仍缺的 TG**（目标 50）：10k 下每轮 ~110 ms ≈ CPU 专家 matmul 40（36 host 层）+ FA decode 15（1.5 ms × 10 层，微基准同形同值）+ 层间握手 ~25–40（`GGML_SCHED_TRACE` 在 256K verify 图上 copies 54 ms + submit 44 ms）+ head 7.5 + draft ~10。50 t/s 在 mean 3.1 下要求 62 ms/轮，即把每层成本压到现在的 1/3。8 GiB 卡在 256K 下最多容 3–4 层 GPU 专家（q4 KV 时可到 4 层），CPU matmul 无法再降；剩余空间全在握手/head/draft 的结构性手术上（持久 GPU 作业、head 融合、GEMV 内核），不是本轮的增量路径。
 
 **R8（2026-11-29，bench 口径修正 + P0-2）**：① **R7 的 bench 塌陷归因修正**。旧 `llama-bench:test_prompt` 在 PP 时把全部 token 标为 output：每 pass 额外计算 2048 行 LM head，并保留 `n_batch×n_vocab×4 ≈ 1.24 GiB` 的**热** logits 输出 buffer；同时 worst-case reserve 按 `n_batch` 预留 1.16 GiB（**冷**，分配后不读写）。修复（`test_prompt` 只输出最后一行 + `n_outputs_max=1`）后：10.4k 协议 ncmoe 30 **125.5 → 228.5**（31 256.5，与旧值一致）；16k（d6000+p10000）悬崖从旧记录 ~30–31 移到 **29→30**（28/29: 74/76；30–33: 127–134）。单独恢复 1.9 GiB reserve 在 ncmoe 30/31 上无差异（127.95 vs 127.45；132.90 vs 134.36）→ **reserve 是记账问题，R7 的 bench 2× 塌陷来自热 logits/LM head，不是 slot 分配时机**。② **P0-2**：槽池在 context 初始化、output/KV/compute 之前分配（`LLAMA_MOE_EAGER_SLOTS=0` 回退 lazy，lazy 仍兜底）；**MTP context 只扫描 NextN 层**——否则 draft 会为 target 的 trunk host 专家层再建一份 528 MiB 池，实测 10k TG **8.4 → 23.3**；eager/lazy 在 16k bench（134.36 vs 133.86）与 10k CLI（23.6 vs 23.3）均中性；fit 记账收紧为 `op_offload && n_ubatch≥32 && n_part>0`。槽池实际 **528 MiB**（Q4_K_XL，ncmoe≤33；最大 host 单张量 176 MiB×3）/ **630 MiB**（-cmoe/41；210×3）——文档此前 486 MiB 偏低。③ 10k CLI 复核：PP 237–238、TG 21.9–23.6（acceptance 0.70–0.75 / mean 3.10–3.26），与 R7 的 27.9 差异主要来自 acceptance/mean-len，长 ctx 无塌陷。④ PPL 门（Q4_K_XL 本文件口径）：gpu-split **6.7566** / cache **6.7566**（逐位一致）/ CPU **6.7451**（−0.17%），PASS；cache 不改变数值路径。P0-3（used 掩码按 ids 指针缓存）经复核为上游 `copy_experts.reset()` 已限定在单图内，**非缺陷**。⑤ P0-4：host-weight 拷贝的回退路径（view 或大于槽步长）此前仍按 slot 事件同步，跳过紧邻 split 的 WAR；现按输入记录 `inputs_pooled`，回退输入改等最近事件。强制回退（`-ot '^output\.weight=CPU'`）的 1-chunk PPL 7.6176 与正常路径一致；全量 PPL 门与修复前逐位一致。详见 `analysis/05-perf-logic-audit.md`。
 
@@ -141,6 +165,13 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | `LLAMA_MOE_CPU_REPACK` / `_PLAIN` / `_ROUTER` | 0 | §4 的实验路径（`_ROUTER=1` 见 §1 长prompt/TG 优先配置，R7 复测短 ctx 无代价） |
 | `LLAMA_MOE_ROUTER_DEV_MIN` | 64 | ≥此 token 数的图走设备侧 router 影子副本（`_ROUTER=1` 时 PP 免 CPU 路由税）；`0` = 全部走 host 单片（旧行为） |
 | `LLAMA_SPEC_FUSE_CATCHUP` | 1 | MTP catch-up 融合：0=eager 对照，1=fused（默认，+2.6% TG），2=fused+trace；见 §7.1a 图级重做记录 |
+| `LLAMA_ATTN_GEMM` | 1 | `0` = 预填充注意力回退 flash attention（对照/排障） |
+| `LLAMA_ATTN_GEMM_MIN` / `_MIN_KV` | 512 / 4096 | GEMM 预填充路径的启用阈值（token 数 / KV 列数） |
+| `LLAMA_ATTN_GEMM_BUDGET` / `_BLOCKS` | 16M / 16 | 单块分数缓冲的元素预算 / 每次最多 query 块数（显存 ↔ 节点数权衡） |
+| `LLAMA_KV_RESERVE_CAP` | 12288 | reserve 图的 n_kv 上限（运行时超出会触发一次 compute buffer 重分配） |
+| `LLAMA_KV_HOST_MEM` | auto | KV 放 host-visible 内存：`1`/`0` 强制，未设则按"KV > 设备内存/4"自动 |
+| `GGML_VK_SYSMEM_DEBUG` | 0 | 打印设备内存堆/类型表（排查 host-visible 分配落点） |
+| `GGML_VK_FA_BR` / `_BC` / `_RS` / `_STAGE` | — | FA tile/staging 实验覆盖（实测对预填充 310 GFLOPS 墙无效，保留作探针） |
 
 ## 6. 复现
 
@@ -158,7 +189,11 @@ build/bin/llama-bench.exe -m <model> -p 10000 -n 0 -r 1 -b 2048 -ub 2048 \
 build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none \
   -st -c 16384 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 3 \
   -ub 2048 --temp 0 --top-k 1 --seed 1234 -n 256 -f prompt-10k.txt           # 10k 全链路
-# （环境变量 LLAMA_MOE_CPU_ROUTER=1 时 TG 27.9 / PP 201，不设时 TG 20.3 / PP 238）
+# R9：256K ctx + 10k prompt（KV 自动 host-visible，GEMM 预填充默认开启）
+build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none \
+  -st -c 262144 -ctk q8_0 -ctv q8_0 --spec-type draft-mtp --spec-draft-n-max 3 \
+  -ub 2048 --temp 0 --top-k 1 --seed 1234 -n 64 -f prompt-10k.txt
+# （LLAMA_MOE_CPU_ROUTER=1 时长 ctx TG +13%；LLAMA_ATTN_GEMM=0 回退 FA 做 A/B）
 ```
 
 ## 7. 下一步
@@ -169,7 +204,11 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
       **2026-11-26 图级重做（定案：根因句柄级定位，fused 上线，质量零损，+2.6% TG）**：按"走图级改造路线"重做。根因（句柄级）：实际加载 arch 是 `qwen35moe`（不是上段猜测的 qwen4exp——后者本来就正确），`src/models/qwen35moe.cpp` `graph_mtp` 无条件把 **dense 未裁剪** tensor 赋给 `res->t_h_nextn`，违反 masked 不变量——masked 时提取按 `n_rows = n_outputs` 行读取且 `get_embeddings_nextn_ith` 经 output_ids 解析行号，混合 output 批下读到 stash 行 0 而非 step-0（`qwen4exp.cpp` / `deepseek4.cpp` 均正确：`masked ? flat_out : flat`）。eager 流永不触发（catch-up n_outputs=0、单步 n_tokens==1、warmup 未消费），属潜伏 bug。修复：masked 时 `t_h_nextn = ggml_get_rows(cur, inp_out_ids)` + `build_forward_expand`。bisect 定案：mode 3（catch-up 独立延迟 decode）与 mode 4（eager + dev 行配对）acceptance 均与 eager 逐位一致（45/53=0.84906，mean 3.50）→ 排除 defer 与配对，锁定混合批提取；修复后 fused n128 **91/107=0.85047，mean 3.53**（精确锚点）。速度（冷却 ABBA n128 同会话配对）：fused 净 **−2.88 ms/轮 ≈ +2.6% TG**，分解 = draft 桶 **+1.07 ms/轮**（混合批税，8/8 完全分离，n64 复现 +1.03）+ target 侧 **−3.94 ms/轮**（catch-up decode 免除）。总吞吐单项配对因 ±8% 机器噪声未达显著（t≈0.5），以分解口径为准。**教训**：同会话内热/VRAM 状态阶跃（实测 18%）会让先后单发对比符号翻转（曾测得 fused "慢 4%" 的伪象）；此类小效应必须用分解口径（`dur(b,g,a)`）+ 交错/ABBA 配对，不能只看总 t/s。env `LLAMA_SPEC_FUSE_CATCHUP`：0=eager 对照，1=fused（默认），2=fused+trace。
    b. ~~**iGPU 层块专家**~~（**冻结，2026-11-26 裁决**：同属多卡专家放置，见 §4）。
    c. 微项：S2 host-visible 直写（−1~2 ms）、`p_min` 早停调优（真实协议 −1~2 ms）、PP/tG 的 Q4_K MMQ tile（§7.2 顺带）。
-2. **PP 已到设计上限**：探针（跳过 WAR 等待）678 vs 实测 674 → 上传/同步已不是瓶颈，PP 700+ 只能从 compute 拿。当前有效算力 ~5.0 TFLOPS（峰值 69%），热点是 `MUL_MAT_ID` 的 MMQ 路径（`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1，比普通 MUL_MAT 的 4 差一档）。可行方向：为 RDNA2/32 KB shmem 调 `m/l_warptile_mmqid_int`、或做 MUL_MAT_ID 专用 tile —— 每个变体都必须过 PPL。
+2. **PP（长 ctx）**：R9 后 10k prompt / 256K ctx 已达 **707 t/s**（短 ctx 649 不变），瓶颈回到 `MUL_MAT_ID`。若还要继续：
+   a. **量化 KV 的反量化搬到 GPU**：现在 K/V 走 CPU 的 quant→f32 CPY（Vulkan 只有 f32→quant 管线），每层 2 次 CPU 拷贝 + H2D；加一个 dequant→f16 的 Vulkan 拷贝管线可省掉 CPU split、把 f32 工作集减半（GEMM 的 K/V 读也减半）。这是当前 PP 图里 ~0.4 GiB 额外显存的主因。
+   b. **FA 内核本身**（可选）：微基准 310 GFLOPS 的墙来自 row_split × GQA 的 K/V 重复读；要做就做成 GQA 折叠 + smem staging 的预填充内核，否则 GEMM 路径已经更快。decode 的 FA（1.5 ms/层 @10k）是 TG 的第二大项，值得单独优化（split_k / tile 已扫过，全部无收益）。
+   c. `MUL_MAT_ID` 的 MMQ tile（原 §7.2）：当前有效算力 ~5 TFLOPS（峰值 69%），`mul_mmq.comp` 对 MUL_MAT_ID 用 BK_STEP=1。每个变体都必须过 PPL。
+   d. MTP 开启时 PP 掉 ~20%（707 → 557）：draft ctx 自己也要预填充 10k（1 层），且调试计数显示 2048-token 的 GEMM 调用数约为 2×（draft 上下文重复参与），值得单独查。
 3. ~~**两卡专家并行**~~（**否决，2026-11-26 用户裁决**，理由与边界见 §4 反模式末条）。
 4. **混合量化**：CPU 层 Q4_K（已由 Q4_K_XL 文件等效达成）/ 更低 bpw 变体；head 可再探 q4_0/q3（PPL 判定）。
 5. **功耗测量**：LibreHardwareMonitor 或 CPU 占用代理（尚无数据）。

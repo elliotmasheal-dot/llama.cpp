@@ -1,5 +1,7 @@
 #include "ggml-vulkan-common.h"
 
+static ggml_backend_buffer_t ggml_backend_vk_buffer_type_host_visible_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size);
+
 static vk_device_architecture get_device_architecture(const vk::PhysicalDevice& device) {
     vk::PhysicalDeviceProperties props = device.getProperties();
 
@@ -1285,6 +1287,23 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
             // Here low-batch FA with large head size is affected.
             // n_rows < 4 switch because workgroup size switches from 128 to 256 there.
             result.limit_occupancy_shmem = (n_rows < 4 ? 14 : 26) * 1024 / 4 / 4;
+        }
+    }
+
+    // experimental overrides (benchmark-only, no effect when unset)
+    {
+        const char * e_br = getenv("GGML_VK_FA_BR");
+        const char * e_bc = getenv("GGML_VK_FA_BC");
+        const char * e_rs = getenv("GGML_VK_FA_RS");
+        const char * e_st = getenv("GGML_VK_FA_STAGE");
+        if (e_br || e_bc || e_rs || e_st) {
+            if (e_br) result.block_rows = atoi(e_br);
+            if (e_bc) result.block_cols = atoi(e_bc);
+            if (e_rs) result.row_split  = atoi(e_rs);
+            if (e_st) result.shmem_staging = atoi(e_st);
+            fprintf(stderr, "[fa-tune] n_rows=%u n_kv=%u hsk=%u hsv=%u -> Br=%u Bc=%u row_split=%u d_split=%u wg=%u stage=%u\n",
+                    n_rows, n_kv, hsk, hsv, result.block_rows, result.block_cols, result.row_split,
+                    result.d_split, result.workgroup_size, result.shmem_staging);
         }
     }
 
@@ -5575,6 +5594,16 @@ vk_device ggml_vk_get_device(size_t idx) {
             /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name, device },
         };
 
+        {
+            ggml_backend_buffer_type_i iface = ggml_backend_vk_buffer_type_interface;
+            iface.alloc_buffer = ggml_backend_vk_buffer_type_host_visible_alloc_buffer;
+            device->buffer_type_host_visible = {
+                /* .iface    = */ iface,
+                /* .device   = */ ggml_backend_reg_dev_get(ggml_backend_vk_reg(), idx),
+                /* .context  = */ new ggml_backend_vk_buffer_type_context{ device->name + "_HostVisible", device },
+            };
+        }
+
         device->idx = idx;
 
         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
@@ -9085,7 +9114,8 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const uint32_t cm2_min_reuse = KV >= 8192 ? 4096 : 8192;
     // Query reuse must cover the conversion and synchronization cost.
     const bool cm2_dequant_kv = KV >= 4096 && neq1 >= cm2_min_queries && (uint64_t) neq1 * qk_ratio >= cm2_min_reuse;
-    const bool use_dequant_kv = ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
+    static const bool fa_no_dequant = getenv("GGML_VK_FA_NO_DEQUANT") != nullptr;
+    const bool use_dequant_kv = !fa_no_dequant && ((k_quant && v_quant) || kv_raw_strided) && neq1 >= 64 &&
                                 is_dense_kv_cache(k) && is_dense_kv_cache(v) &&
                                 (uint64_t)ggml_nelements(k) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
                                 (uint64_t)ggml_nelements(v) * kv_scratch_ts <= ctx->device->properties.limits.maxStorageBufferRange &&
@@ -14312,6 +14342,29 @@ ggml_backend_buffer_t ggml_backend_vk_buffer_type_alloc_buffer(ggml_backend_buff
     return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
 }
 
+// buffer type backed by host-visible (system) memory, usable by the compute shaders
+static ggml_backend_buffer_t ggml_backend_vk_buffer_type_host_visible_alloc_buffer(ggml_backend_buffer_type_t buft, size_t size) {
+    VK_LOG_MEMORY("ggml_backend_vk_buffer_type_host_visible_alloc_buffer(" << size << ")");
+    ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
+
+    vk_buffer dev_buffer = nullptr;
+    try {
+        dev_buffer = ggml_vk_create_buffer_sysmem(ctx->device, size);
+    } catch (const vk::SystemError& e) {
+        return nullptr;
+    }
+
+    ggml_backend_vk_buffer_context * bufctx = new ggml_backend_vk_buffer_context(ctx->device, std::move(dev_buffer), ctx->name);
+
+    return ggml_backend_buffer_init(buft, ggml_backend_vk_buffer_interface, bufctx, size);
+}
+
+ggml_backend_buffer_type_t ggml_backend_vk_host_visible_buffer_type(ggml_backend_dev_t dev) {
+    ggml_backend_vk_device_context * dev_ctx = (ggml_backend_vk_device_context *) dev->context;
+    vk_device vkdev = ggml_vk_get_device(dev_ctx->device);
+    return &vkdev->buffer_type_host_visible;
+}
+
 size_t ggml_backend_vk_buffer_type_get_alignment(ggml_backend_buffer_type_t buft) {
     ggml_backend_vk_buffer_type_context * ctx = (ggml_backend_vk_buffer_type_context *) buft->context;
     return ctx->device->properties.limits.minStorageBufferOffsetAlignment;
@@ -15634,7 +15687,15 @@ static ggml_status ggml_backend_vk_graph_compute(ggml_backend_t backend, ggml_cg
         std::fill(ctx->query_nodes.begin(), ctx->query_nodes.end(), nullptr);
         std::fill(ctx->query_node_idx.begin(), ctx->query_node_idx.end(), 0);
 
-        GGML_ASSERT(ctx->compute_ctx.expired());
+        if (!ctx->compute_ctx.expired()) {
+            // a batched-submission ctx is still open (split-level batching): flush it first
+            auto open_ctx = ctx->compute_ctx.lock();
+            ggml_vk_ctx_end(open_ctx);
+            ggml_vk_submit(open_ctx, {});
+            ctx->submit_pending = true;
+            ggml_vk_synchronize(ctx);
+            ctx->compute_ctx.reset();
+        }
         compute_ctx = ggml_vk_get_compute_ctx(ctx);
         ctx->query_idx = 0;
         compute_ctx->s->buffer->buf.writeTimestamp(vk::PipelineStageFlagBits::eAllCommands, ctx->query_pool, ctx->query_idx++);
@@ -17630,6 +17691,9 @@ static void * ggml_backend_vk_reg_get_proc_address(ggml_backend_reg_t reg, const
         return (void *) ggml_backend_vk_comm_allreduce_tensor;
     }
 #endif
+    if (strcmp(name, "ggml_backend_vk_host_visible_buffer_type") == 0) {
+        return (void *) ggml_backend_vk_host_visible_buffer_type;
+    }
     if (strcmp(name, "ggml_backend_fusion_get") == 0) {
         return (void *) ggml_backend_vk_fusion_get;
     }

@@ -36,14 +36,27 @@ ggml_backend_buffer_type_i ggml_backend_vk_buffer_type_interface = {
     /* .is_host             = */ NULL,
 };
 
-static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags) {
+static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDeviceMemoryProperties* mem_props, vk::MemoryRequirements* mem_req, vk::MemoryPropertyFlags flags,
+                                                            vk::MemoryPropertyFlags avoid = vk::MemoryPropertyFlags(0)) {
     std::vector<uint32_t> indices;
 
-    for (uint32_t i = 0; i < mem_props->memoryTypeCount; ++i) {
-        vk::MemoryType memory_type = mem_props->memoryTypes[i];
-        if ((mem_req->memoryTypeBits & ((uint64_t)1 << i)) &&
-            (flags & memory_type.propertyFlags) == flags &&
-            mem_props->memoryHeaps[memory_type.heapIndex].size >= mem_req->size) {
+    // prefer types without the avoided flags, fall back to the rest
+    for (int pass = 0; pass < 2; ++pass) {
+        for (uint32_t i = 0; i < mem_props->memoryTypeCount; ++i) {
+            vk::MemoryType memory_type = mem_props->memoryTypes[i];
+            if (!(mem_req->memoryTypeBits & ((uint64_t)1 << i))) {
+                continue;
+            }
+            if ((flags & memory_type.propertyFlags) != flags) {
+                continue;
+            }
+            if (mem_props->memoryHeaps[memory_type.heapIndex].size < mem_req->size) {
+                continue;
+            }
+            const bool avoided = (avoid & memory_type.propertyFlags) != vk::MemoryPropertyFlags(0);
+            if (pass == 0 ? avoided : !avoided) {
+                continue;
+            }
             indices.push_back(i);
         }
     }
@@ -51,7 +64,7 @@ static std::vector<uint32_t> ggml_vk_find_memory_properties(const vk::PhysicalDe
 }
 
 static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std::initializer_list<vk::MemoryPropertyFlags> & req_flags_list,
-                                       void *import_ptr = nullptr) {
+                                       void *import_ptr = nullptr, vk::MemoryPropertyFlags avoid_flags = vk::MemoryPropertyFlags(0)) {
     VK_LOG_DEBUG("ggml_vk_create_buffer(" << device->name << ", " << size << ", " << to_string(req_flags_list.begin()[0]) << ", " << to_string(req_flags_list.begin()[req_flags_list.size()-1]) << ")");
     if (size > device->max_buffer_size) {
         throw vk::OutOfDeviceMemoryError("Requested buffer size exceeds device buffer size limit");
@@ -147,7 +160,7 @@ static vk_buffer ggml_vk_create_buffer(vk_device& device, size_t size, const std
         for (auto it = req_flags_list.begin(); it != req_flags_list.end(); it++) {
             const auto & req_flags = *it;
 
-            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags);
+            const std::vector<uint32_t> memory_type_indices = ggml_vk_find_memory_properties(&mem_props, &mem_req, req_flags, avoid_flags);
 
             if (memory_type_indices.empty()) {
                 continue;
@@ -254,6 +267,29 @@ vk_buffer ggml_vk_create_buffer_device(vk_device& device, size_t size) {
     }
 
     return buf;
+}
+
+vk_buffer ggml_vk_create_buffer_sysmem(vk_device& device, size_t size) {
+    static const bool sysmem_debug = getenv("GGML_VK_SYSMEM_DEBUG") != nullptr;
+    if (sysmem_debug) {
+        const auto mp = device->physical_device.getMemoryProperties();
+        for (uint32_t i = 0; i < mp.memoryHeapCount; ++i) {
+            GGML_LOG_INFO("ggml_vulkan:   heap %u: %.2f GiB flags 0x%x\n", i, mp.memoryHeaps[i].size / 1024.0/1024/1024, (uint32_t) mp.memoryHeaps[i].flags);
+        }
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            GGML_LOG_INFO("ggml_vulkan:   type %u: heap %u flags 0x%x\n", i, mp.memoryTypes[i].heapIndex, (uint32_t) mp.memoryTypes[i].propertyFlags);
+        }
+    }
+    try {
+        // host-visible memory outside of the device-local heap, i.e. system RAM (with rebar the
+        // host-visible flag can also be exposed by the VRAM heap, which would defeat the purpose)
+        return ggml_vk_create_buffer(device, size, {vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent},
+                                     nullptr, vk::MemoryPropertyFlagBits::eDeviceLocal);
+    } catch (const vk::SystemError& e) {
+        std::cerr << "ggml_vulkan: System memory allocation of size " << size << " failed." << std::endl;
+        std::cerr << "ggml_vulkan: " << e.what() << std::endl;
+        throw e;
+    }
 }
 
 void ggml_vk_destroy_buffer(vk_buffer& buf) {

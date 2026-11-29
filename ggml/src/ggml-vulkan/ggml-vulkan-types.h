@@ -1057,6 +1057,9 @@ struct vk_device_struct {
 
     ggml_backend_buffer_type buffer_type;
 
+    // same interface as buffer_type, but backed by host-visible (system) memory that the shaders can access directly
+    ggml_backend_buffer_type buffer_type_host_visible;
+
     bool disable_fusion;
     std::atomic<bool> fusion_stats_enabled {false};
     std::mutex fusion_mutex;

@@ -101,6 +101,43 @@ llama_kv_cache::llama_kv_cache(
 
     const uint32_t n_layer = hparams.n_layer_all;
 
+    // decide once whether the cache lives in device memory or in host-visible (system) memory.
+    // the Vulkan host-visible buffer type is still accessible by the shaders, and keeping a large
+    // cache off the device leaves room for expert weights.
+    // LLAMA_KV_HOST_MEM=0/1 forces the choice, otherwise it is made from the cache size vs. device memory
+    bool kv_host_mem = false;
+    if (offload && !no_alloc) {
+        size_t kv_bytes = 0;
+        for (uint32_t il = 0; il < n_layer; ++il) {
+            if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                continue;
+            }
+            kv_bytes += ggml_row_size(type_k, hparams.n_embd_k_gqa(il)) * kv_size;
+            kv_bytes += ggml_row_size(type_v, hparams.n_embd_v_gqa(il)) * kv_size;
+        }
+
+        const char * e = getenv("LLAMA_KV_HOST_MEM");
+        if (e != nullptr && (strcmp(e, "0") == 0 || strcmp(e, "1") == 0)) {
+            kv_host_mem = strcmp(e, "1") == 0;
+        } else {
+            size_t dev_total = 0;
+            for (uint32_t il = 0; il < n_layer && dev_total == 0; ++il) {
+                if (!hparams.has_kv(il)) {
+                    continue;
+                }
+                ggml_backend_dev_props props;
+                ggml_backend_dev_get_props(model.dev_layer(il), &props);
+                dev_total = props.memory_total;
+            }
+            // more than a quarter of the device memory: the experts need that room more than the cache does
+            kv_host_mem = dev_total > 0 && kv_bytes > dev_total / 4;
+        }
+
+        if (kv_host_mem) {
+            LLAMA_LOG_INFO("%s: keeping the KV cache (%.2f GiB) in host memory\n", __func__, kv_bytes / 1024.0/1024/1024);
+        }
+    }
+
     // define a comparator for the buft -> ctx map to ensure that the order is well-defined:
     struct ggml_backend_buft_comparator {
         bool operator()(const ggml_backend_buffer_type_t & lhs, const ggml_backend_buffer_type_t & rhs) const {
@@ -216,6 +253,16 @@ llama_kv_cache::llama_kv_cache(
         if (offload) {
             auto * dev = model.dev_layer(il);
             buft = ggml_backend_dev_buffer_type(dev);
+
+            // optional: keep the KV cache in host-visible (system) memory so that a large context
+            // does not consume device memory. the shaders access it over the bus.
+            if (kv_host_mem) {
+                auto * get_buft = (ggml_backend_buffer_type_t (*)(ggml_backend_dev_t)) ggml_backend_reg_get_proc_address(
+                        ggml_backend_dev_backend_reg(dev), "ggml_backend_vk_host_visible_buffer_type");
+                if (get_buft) {
+                    buft = get_buft(dev);
+                }
+            }
 
             dev_name = ggml_backend_dev_name(dev);
         }

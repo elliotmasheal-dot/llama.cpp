@@ -309,6 +309,24 @@ bool llm_graph_input_pos::can_reuse(const llm_graph_params & params) {
     return res;
 }
 
+void llm_graph_input_pos_f32::set_input(const llama_ubatch * ubatch) {
+    if (ubatch->pos && pos) {
+        const int64_t n_tokens = ubatch->n_tokens;
+        GGML_ASSERT(pos->type == GGML_TYPE_F32 && pos->ne[0] == n_tokens);
+
+        std::vector<float> pos_data(n_tokens);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            pos_data[i] = (float) ubatch->pos[i];
+        }
+
+        ggml_backend_tensor_set(pos, pos_data.data(), 0, n_tokens*sizeof(float));
+    }
+}
+
+bool llm_graph_input_pos_f32::can_reuse(const llm_graph_params & params) {
+    return pos->ne[0] == params.ubatch.n_tokens;
+}
+
 void llm_graph_input_attn_temp::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && attn_scale) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -3140,6 +3158,140 @@ ggml_tensor * llm_graph_context::build_pos_bias(ggml_tensor * pos_bucket, ggml_t
     return pos_bias;
 }
 
+// GEMM based prompt-processing attention.
+//
+// flash attention is bound by the redundant K/V reads of the scalar path (~0.3 TFLOPS on RDNA2),
+// while the regular matmul kernels reach 5-9 TFLOPS. for prompt processing the attention is
+// therefore expressed as two batched matmuls with an explicit softmax, blocked over the queries so
+// that the [n_kv, n_q_block, n_head] score buffer stays small regardless of the context size.
+//
+// the causal mask is generated in the graph from the ubatch positions, so the graph has no
+// n_ctx x n_ubatch mask input and the reserve graph stays small:
+//   mask[c, r] = 0           if pos(r) >= c
+//              = -inf        otherwise
+// this assumes that the KV cells of the sequence are packed contiguously at their positions,
+// which holds for prompt processing of a single sequence (checked by the caller).
+ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
+        ggml_tensor * q,   // [n_embd_head, n_tokens, n_head_q]
+        ggml_tensor * k,   // [n_embd_head, n_kv,      n_head_kv]
+        ggml_tensor * v,   // [n_embd_head, n_kv,      n_head_kv]
+              float   kq_scale,
+                int   il) const {
+    const int64_t hsk   = q->ne[0];
+    const int64_t n_q   = q->ne[1];
+    const int64_t nh    = q->ne[2];
+    const int64_t nh_kv = k->ne[2];
+
+    const int64_t n_kv_full = k->ne[1];
+
+    // during the reserve pass the KV cache is empty but reports n_ctx columns - build the graph with a
+    // realistic prefix length instead, otherwise the score/mask buffers would be sized for a full-ctx prompt
+    static const int64_t kv_reserve_cap = getenv("LLAMA_KV_RESERVE_CAP") ? atoll(getenv("LLAMA_KV_RESERVE_CAP")) : 12288;
+    const int64_t n_kv = res->is_reserve && kv_reserve_cap > 0 ? std::min(n_kv_full, kv_reserve_cap) : n_kv_full;
+
+    if (n_kv < n_kv_full) {
+        // views over the first n_kv columns (the reserve graph is never executed)
+        const int64_t nb1 = k->nb[1], nb2 = k->nb[2];
+        k = ggml_view_3d(ctx0, k, hsk, n_kv, nh_kv, nb1, nb2, 0);
+        v = ggml_view_3d(ctx0, v, hsk, n_kv, nh_kv, nb1, nb2, 0);
+    }
+
+    GGML_ASSERT(nh % nh_kv == 0);
+    GGML_ASSERT(q->nb[0] == ggml_element_size(q));
+
+    // position of each query row, as f32 input
+    auto inp_pos = std::make_unique<llm_graph_input_pos_f32>();
+    inp_pos->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_q);
+    ggml_set_input(inp_pos->pos);
+    ggml_set_name(inp_pos->pos, "attn_gemm_pos");
+    ggml_tensor * pos_row = inp_pos->pos;
+    res->add_input(std::move(inp_pos));
+
+    // column positions [n_kv]
+    ggml_tensor * pos_col = ggml_arange(ctx0, 0.0f, (float) n_kv, 1.0f);
+    cb(pos_col, "attn_gemm_pos_col", il);
+
+    // the QK matmul with a quantized K and a GQA broadcast is much slower than dense - dequantize
+    ggml_tensor * k_conv = k;
+    if (k->type != GGML_TYPE_F16 && k->type != GGML_TYPE_F32) {
+        k_conv = ggml_cpy(ctx0, k, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, k->ne[0], k->ne[1], k->ne[2]));
+        cb(k_conv, "attn_gemm_k_dequant", il);
+    }
+
+    // V^T for the value matmul: [n_kv, n_embd_head, n_head_kv]
+    // note: a quantized tensor cannot be transposed in a matmul, dequantize first
+    ggml_tensor * v_conv = v;
+    if (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_F32) {
+        v_conv = ggml_cpy(ctx0, v, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2]));
+        cb(v_conv, "attn_gemm_v_dequant", il);
+    }
+    ggml_tensor * vt = ggml_cont(ctx0, ggml_transpose(ctx0, v_conv));
+    cb(vt, "attn_gemm_vt", il);
+
+    // split the queries so that one score buffer stays around LLAMA_ATTN_GEMM_BUDGET f32 elements
+    static const int64_t score_budget = getenv("LLAMA_ATTN_GEMM_BUDGET") ? atoll(getenv("LLAMA_ATTN_GEMM_BUDGET")) : (16LL << 20);
+    static const int64_t max_blocks   = getenv("LLAMA_ATTN_GEMM_BLOCKS") ? atoll(getenv("LLAMA_ATTN_GEMM_BLOCKS")) : 16;
+    int64_t qb = score_budget / std::max<int64_t>(1, n_kv * nh);
+    qb = std::max<int64_t>(qb, (n_q + max_blocks - 1) / max_blocks);
+    qb = std::max<int64_t>(8, std::min<int64_t>(n_q, qb));
+    qb = ((qb + 7)/8)*8;
+    qb = std::min<int64_t>(qb, n_q);
+
+    {
+        static bool logged = false;
+        if (!logged) {
+            logged = true;
+            LLAMA_LOG_INFO("%s: GEMM prefill attention: n_q = %d, n_kv = %d, n_head = %d, n_head_kv = %d, q_block = %d\n",
+                    __func__, (int) n_q, (int) n_kv, (int) nh, (int) nh_kv, (int) qb);
+        }
+    }
+
+    ggml_tensor * out = nullptr;
+
+    for (int64_t b = 0; b < n_q; b += qb) {
+        const int64_t nqb = std::min<int64_t>(qb, n_q - b);
+
+        // causal mask for this query block: [n_kv, nqb] f32
+        ggml_tensor * pos_rows = ggml_view_1d(ctx0, pos_row, nqb, b*sizeof(float));
+        ggml_tensor * row_2d   = ggml_reshape_2d(ctx0, pos_rows, 1, nqb);
+        ggml_tensor * col_2d   = ggml_reshape_2d(ctx0, pos_col, n_kv, 1);
+
+        ggml_tensor * row_rep = ggml_repeat(ctx0, row_2d, ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, n_kv, nqb)); // [n_kv, nqb]
+        cb(row_rep, "attn_gemm_row", il);
+        ggml_tensor * col_rep = ggml_repeat(ctx0, col_2d, row_rep);                                             // [n_kv, nqb]
+        cb(col_rep, "attn_gemm_col", il);
+
+        // visible: pos_row + 0.5 > pos_col
+        ggml_tensor * diff = ggml_sub(ctx0, ggml_scale_bias(ctx0, row_rep, 1.0f, 0.5f), col_rep);
+        ggml_tensor * vis  = ggml_step(ctx0, diff);
+        cb(vis, "attn_gemm_vis", il);
+        // visible -> 0, masked -> -1e30
+        ggml_tensor * mask = ggml_scale_bias(ctx0, vis, 1e30f, -1e30f);
+        cb(mask, "attn_gemm_mask", il);
+
+        ggml_tensor * q_b = ggml_view_3d(ctx0, q, hsk, nqb, nh, q->nb[1], q->nb[2], b*q->nb[1]);
+
+        ggml_tensor * kq = ggml_mul_mat(ctx0, k_conv, q_b);                  // [n_kv, nqb, nh] f32
+        cb(kq, "attn_gemm_kq", il);
+
+        kq = ggml_soft_max_ext(ctx0, kq, mask, kq_scale, 0.0f);
+        cb(kq, "attn_gemm_softmax", il);
+
+        ggml_tensor * kqv = ggml_mul_mat(ctx0, vt, kq);                      // [n_embd_head, nqb, nh] f32
+        cb(kqv, "attn_gemm_kqv", il);
+
+        kqv = ggml_permute(ctx0, kqv, 0, 2, 1, 3);                           // [n_embd_head, nh, nqb, 1]
+        kqv = ggml_cont_2d(ctx0, kqv, hsk*nh, nqb);                          // [n_embd_head*nh, nqb]
+        cb(kqv, "attn_gemm_kqv_2d", il);
+
+        out = out == nullptr ? kqv : ggml_concat(ctx0, out, kqv, 1);
+    }
+
+    cb(out, "attn_gemm_out", il);
+
+    return out;
+}
+
 ggml_tensor * llm_graph_context::build_attn_mha(
          ggml_tensor * q,
          ggml_tensor * k,
@@ -3170,7 +3322,58 @@ ggml_tensor * llm_graph_context::build_attn_mha(
 
     const bool use_flash_attn = cparams.flash_attn && kq_b == nullptr;
     GGML_ASSERT(use_flash_attn || kv_rows == nullptr);
-    if (use_flash_attn) {
+
+    // prompt processing through the matmul kernels: flash attention is ~16x below the matmul
+    // throughput on RDNA2 and its dense mask scales with n_ctx
+    static const int64_t gemm_min_tokens = getenv("LLAMA_ATTN_GEMM_MIN") ? atoll(getenv("LLAMA_ATTN_GEMM_MIN")) : 512;
+    static const int64_t gemm_min_kv     = getenv("LLAMA_ATTN_GEMM_MIN_KV") ? atoll(getenv("LLAMA_ATTN_GEMM_MIN_KV")) : 4096;
+    static const bool    gemm_disabled   = getenv("LLAMA_ATTN_GEMM") != nullptr && atoi(getenv("LLAMA_ATTN_GEMM")) == 0;
+
+    bool use_gemm_attn = use_flash_attn && !gemm_disabled &&
+        kv_rows == nullptr && sinks == nullptr && v_mla == nullptr && kq_b == nullptr &&
+        hparams.f_max_alibi_bias == 0.0f && !hparams.attn_soft_cap && n_kv_max == 0 &&
+        n_tokens >= gemm_min_tokens &&
+        // below this the flash attention kernel is cheaper (no dequant of K/V, smaller working set)
+        (k->ne[1] >= gemm_min_kv || res->is_reserve) &&
+        ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 && ubatch.pos != nullptr &&
+        q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1;
+
+    static const bool gemm_debug = getenv("LLAMA_ATTN_GEMM_DEBUG") != nullptr;
+    if (gemm_debug) {
+        fprintf(stderr, "[gemm-attn] fa=%d dis=%d kv_rows=%d sinks=%d vmla=%d kqb=%d alibi=%g softcap=%d nkvmax=%d "
+                "n_tokens=%d min=%d seqs=%d unq=%d pos=%d q3=%d k3=%d v3=%d => %d\n",
+                (int) use_flash_attn, (int) gemm_disabled, (int) (kv_rows != nullptr), (int) (sinks != nullptr),
+                (int) (v_mla != nullptr), (int) (kq_b != nullptr), hparams.f_max_alibi_bias,
+                (int) hparams.attn_soft_cap, (int) n_kv_max, (int) n_tokens, (int) gemm_min_tokens,
+                (int) ubatch.n_seqs, (int) ubatch.n_seqs_unq, (int) (ubatch.pos != nullptr),
+                (int) q->ne[3], (int) k->ne[3], (int) v->ne[3], (int) use_gemm_attn);
+    }
+    // the causal mask generated in build_attn_gemm_prefill assumes that the ubatch is a contiguous
+    // suffix of a single sequence, with the KV cells packed at their positions
+    if (use_gemm_attn && !res->is_reserve) {
+        static const bool gemm_debug = getenv("LLAMA_ATTN_GEMM_DEBUG") != nullptr;
+        if (gemm_debug) {
+            fprintf(stderr, "[gemm-attn] n_tokens=%d n_seqs=%d n_seqs_unq=%d pos0=%d reserve=%d\n",
+                    (int) n_tokens, (int) ubatch.n_seqs, (int) ubatch.n_seqs_unq,
+                    ubatch.pos ? (int) ubatch.pos[0] : -1, (int) res->is_reserve);
+        }
+        for (int64_t i = 1; i < n_tokens; ++i) {
+            if (ubatch.pos[i] != ubatch.pos[i - 1] + 1) {
+                use_gemm_attn = false;
+                break;
+            }
+        }
+        // the cache rows must be the packed prefix of the positions: the batch appends at its positions
+        // and the only extra rows are the padding up to the padded n_kv (see llama_kv_cache::get_n_kv)
+        const int64_t pos0 = ubatch.pos[0];
+        if (pos0 < 0 || k->ne[1] < pos0 + n_tokens || k->ne[1] > pos0 + n_tokens + 256) {
+            use_gemm_attn = false;
+        }
+    }
+
+    if (use_gemm_attn) {
+        cur = build_attn_gemm_prefill(q, k, v, kq_scale, il);
+    } else if (use_flash_attn) {
         GGML_ASSERT(kq_b == nullptr && "Flash attention does not support KQ bias yet");
 
         if (v_trans) {

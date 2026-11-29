@@ -211,6 +211,37 @@ with `-ncmoe` (it pins every expert to the CPU and overrides the count).
 Details and the rest of the measured work are in
 [docs/optimization-plan.md](optimization-plan.md).
 
+## Long-context prompt processing (R9, 2026-11-29)
+
+The prefill attention used to be the dominant long-context PP cost: Vulkan flash
+attention caps at ~310 GFLOPS for every prefill shape (16x below the matmul
+kernels), which made PP scale as `passes * (fixed + 0.6 ms per 1k KV positions)`.
+Prefill now runs the attention through the regular matmul kernels (`MUL_MAT` with
+a graph-generated causal mask, q blocked over the KV length); decode keeps FA.
+
+`llama-bench`, Q4_K_XL, q8_0 K/V, `-ngl 99 -ncmoe 33 -t 8 -b 2048 -ub 2048`:
+
+| test | before | after |
+|---|---:|---:|
+| pp2048 | 646.9 | 649.6 |
+| pp2048 @ d4096 | 256.8 | 757.1 |
+| pp2048 @ d8192 | 159.6 | 674.5 |
+| pp10000 | 259.2 | 701.2 |
+
+`llama-cli`, 10k-token prompt, `-c 262144 -ctk q8_0 -ctv q8_0` (the KV cache is
+automatically placed in host-visible memory at this size; see the plan doc):
+
+| setting | PP t/s | TG t/s |
+|---|---:|---:|
+| ncmoe 33, no MTP | 706.7 | - |
+| ncmoe 33, MTP3 | 556.7 | 28.3 |
+| ncmoe 38, q4_0 K/V, MTP3 | 563.6 | 27.3 |
+| ncmoe 36, `-c 16384`, MTP3, `LLAMA_MOE_CPU_ROUTER=1` | 562.8 | 30.7 |
+
+Quality: the bench gate is bit-identical (6.7566 / 6.7566 / 6.7451 on this
+file), and a prefill-shaped perplexity run (`-c 4096`) gives 4.8789 against
+4.8778 for the flash-attention path (+0.02%).
+
 ## Caveats
 
 - Laptop hardware: long runs can thermal-throttle. llama-bench numbers use

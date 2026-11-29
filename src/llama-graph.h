@@ -200,6 +200,19 @@ public:
     const llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ;
 };
 
+// positions of the ubatch tokens as f32, used by the GEMM prefill attention to build the causal mask
+class llm_graph_input_pos_f32 : public llm_graph_input_i {
+public:
+    llm_graph_input_pos_f32() = default;
+    virtual ~llm_graph_input_pos_f32() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * pos = nullptr; // F32 [n_batch]
+};
+
 // temperature tuning, used by llama4
 class llm_graph_input_attn_temp : public llm_graph_input_i {
 public:
@@ -1020,6 +1033,9 @@ public:
 
     void set_params(const llm_graph_params & params);
 
+    // true when this graph is only built to size the compute buffers (never executed)
+    bool is_reserve = false;
+
     // important graph nodes
     ggml_tensor * t_inp_tokens  = nullptr;
     ggml_tensor * t_inp_embd    = nullptr; // [n_embd_inp, n_tokens]
@@ -1335,6 +1351,16 @@ struct llm_graph_context {
             ggml_tensor * sinks,   // [n_head_q]
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
+                  float   kq_scale,
+                    int   il) const;
+
+    // prompt-processing attention through the regular matmul kernels (q blocked over the KV length)
+    //   q: [n_embd_head, n_tokens, n_head], k/v: [n_embd_head, n_kv, n_head_kv] (permuted views)
+    //   returns [n_embd_head*n_head, n_tokens]
+    ggml_tensor * build_attn_gemm_prefill(
+            ggml_tensor * q,
+            ggml_tensor * k,
+            ggml_tensor * v,
                   float   kq_scale,
                     int   il) const;
 
