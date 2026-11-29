@@ -203,6 +203,19 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
 
 ## 7. 下一步
 
+### 7.0a 若要达到 TG 50：运行时重设计（用户 2026-11-29 提议）
+
+本轮实测把目标写成了一条可执行的工程规格。10k prompt 下一个 verify 轮的**无开销下界**是逐层串行链：
+`40 层 × (GPU attention 0.60 ms + CPU 专家 matmul 1.1 ms) ≈ 68 ms`（256K/37 host 层时为 65 ms），
+再加 head 7.5 + draft 10 就是 62–85 ms。现状 93–106 ms 多出的 **30–40 ms 全部是每层的握手**：
+`GGML_SCHED_TRACE` 显示 copies 42 ms（等本层 attention 的 RAW）+ submit 7 ms + 每 split 的 WDDM 往返。
+因此唯一的 50+ 路径是把「提交」与「计算」真正重叠：
+
+1. **双队列流水执行器**：scheduler 把每层拆成 GPU 任务（attention、GPU 常驻层 MoE）与 CPU 任务（host 层 MoE），由提交线程与 CPU worker 线程并行消费；层间依赖用设备时间线信号量（已有 `ggml_backend_event_*`）+ host 侧自旋标志，不再每次 `vkQueueSubmit` + fence。
+2. **激活双缓冲**：`attn_post_norm` / `ffn_moe_down` 的跨设备交接用 2 份缓冲，允许提交提前一层，CPU 不再阻塞在「等 GPU 本层」。
+3. **上限提醒**：即使握手归零，37 host 层也不到 50（65 ms + head/draft ≈ 82 ms → 40 t/s）。要 50 需要 ≤30 host 层，即 ≥10 层 GPU 专家（4.8 GiB）——256K 下只能靠 q4 KV（1.4 GiB）+ host-visible 其余，或换 12 GiB 级别的卡。**这是硬件/架构边界，不是实现问题**；重设计能拿到的是 40–45 t/s 档。
+4. MTP 侧：draft 镜像的 staging（h_nextn 行拷入 draft 自有缓冲）+ 延迟镜像，见 §7.1d，可让带 MTP 的 PP 回到 ~690。
+
 0. **TG 的 50 目标：R9 定量的物理边界**。10k prompt / ncmoe 36 / router：verify 图 `GGML_SCHED_TRACE` total **93 ms**，其中 copies 42 ms（绝大多数是等 GPU 本层 attention 的 RAW 等待，0.6 ms/层）、submit 51 ms（其中 CPU 专家 matmul 43 ms、Vulkan 录制/提交 7 ms）；`GGML_VK_PERF_LOGGER` 实测 decode attention 仅 **0.31 ms/层（1 token）/ 0.60 ms/层（3 token）**，head 2.5 ms/pass（`MUL_MAT_VEC q8_0 m=248320 n=3 k=2048`，540 MB @ 216 GB/s）。链式结构：每层 = GPU attention 0.6 + 等它 + CPU MoE 1.1，**严格串行**（本层 MoE 需要本层 attention，下一层 attention 需要本层 MoE；verify 的 4 个 token 同一序列、因果相关，不能拆流重叠）。于是每轮 ~40×(0.6+1.1)=68 ms + head 7.5 + draft ~10 + submit 7 ≈ **93–106 ms**。50 t/s（mean 3.26 → 62 ms/轮）需要每层 1.55 ms，即 CPU MoE ≈0.9 ms（需 28–30 层 GPU 专家 = 13–14 GiB，256K 下 KV 另占 1.4–2.7 GiB）——8 GiB 卡做不到；减往返成本（持久命令缓冲/用户态栅栏）只能补 ~15 ms（→40 t/s 档）。n_max 扫描（3 最优）、split_k 密度（2/CU 已最优，4→16 单调变差）、`GGML_SCHED_EVENTS=0`（TG +10% 但 PP −37%）均已实测。**结论：TG 50 在本机不可达**，除非换执行模型（把 GPU 与 CPU 工作真正重叠，需要双线程调度器）或更大的卡。
 1. **TG（去 50）**：现状 37.5（Q4_K_XL 口径，短prompt；Q4H/Q3CPU 变体已测负并否决——质量类改动双重罚，见 §4）。轮内预算 ~93 ms：CPU matmul ~33（**带宽受限**，1.74 GB/round @ ~50 GB/s，字节减不动）+ 握手 ~23（WDDM submit+fence ~350 µs/层是 RAW 物理成本，地板 ~15 ms）+ head ~7.5（head 字节不许动）+ draft ~11.8 + GPU ~6 + 杂项。**增量路径已尽，剩下的都是结构性手术**：
    a. **draft ctx 并进主图调度**（−4~6 ms）：draft pass ~5.9 ms 中 host 侧 ~2.8 ms 是 ctx_dft 独立 scheduler 的跨 context 往返；根治需把 MTP 头的 forward 并进主 scheduler（图类型/KV/采样链改造）。

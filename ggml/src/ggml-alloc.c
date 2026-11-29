@@ -957,6 +957,14 @@ void ggml_gallocr_reserve_n_size(
 }
 
 bool ggml_gallocr_reserve_n(ggml_gallocr_t galloc, struct ggml_cgraph * graph, const int * node_buffer_ids, const int * leaf_buffer_ids) {
+    const bool reserve_dump = getenv("GGML_SCHED_ALLOC_DUMP") != NULL;
+    if (reserve_dump) {
+        for (int i = 0; i < graph->n_nodes; ++i) {
+            if (strstr(graph->nodes[i]->name, "attn_gemm") != NULL && i >= 380 && i <= 430) {
+                fprintf(stderr, "[alloc-dump] reserve %d %s %zu B\n", i, graph->nodes[i]->name, ggml_nbytes(graph->nodes[i]));
+            }
+        }
+    }
     return ggml_gallocr_reserve_n_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids, /*no_alloc =*/ false);
 }
 
@@ -1004,7 +1012,12 @@ static bool ggml_gallocr_node_needs_realloc(ggml_gallocr_t galloc, struct ggml_t
 }
 
 static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph * graph) {
+    const bool reason_trace = getenv("GGML_SCHED_ALLOC_TRACE") != NULL;
+
     if (galloc->n_nodes != graph->n_nodes) {
+        if (reason_trace) {
+            fprintf(stderr, "[alloc-trace] needs_realloc: nodes %d != %d\n", galloc->n_nodes, graph->n_nodes);
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of nodes\n", __func__);
 #endif
@@ -1012,6 +1025,9 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
     }
 
     if (galloc->n_leafs != graph->n_leafs) {
+        if (reason_trace) {
+            fprintf(stderr, "[alloc-trace] needs_realloc: leafs %d != %d\n", galloc->n_leafs, graph->n_leafs);
+        }
 #ifndef NDEBUG
         GGML_LOG_DEBUG("%s: graph has different number of leafs\n", __func__);
 #endif
@@ -1023,6 +1039,10 @@ static bool ggml_gallocr_needs_realloc(ggml_gallocr_t galloc, struct ggml_cgraph
         struct node_alloc * node_alloc = &galloc->node_allocs[i];
 
         if (!ggml_gallocr_node_needs_realloc(galloc, node, &node_alloc->dst)) {
+            if (reason_trace) {
+                fprintf(stderr, "[alloc-trace] needs_realloc: node %d (%s, %zu B) does not fit (size_max = %zu, buf_id = %d)\n",
+                        i, node->name, ggml_nbytes(node), node_alloc->dst.size_max, node_alloc->dst.buffer_id);
+            }
 #ifndef NDEBUG
             GGML_LOG_DEBUG("%s: node %s is not valid\n", __func__, node->name);
 #endif

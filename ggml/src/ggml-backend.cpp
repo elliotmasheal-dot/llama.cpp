@@ -2726,10 +2726,31 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     sched->cur_copy = sched->next_copy;
     sched->next_copy = (sched->next_copy + 1) % sched->n_copies;
 
+    static const bool alloc_trace = getenv("GGML_SCHED_ALLOC_TRACE") != nullptr;
+    static const bool alloc_dump  = getenv("GGML_SCHED_ALLOC_DUMP") != nullptr;
+    const int64_t t_a0 = alloc_trace ? ggml_time_us() : 0;
+
+    if (alloc_dump) {
+        // dump the node names around the first query block of the first attention layer
+        for (int i = 0; i < graph->n_nodes && i < 460; ++i) {
+            char * n = graph->nodes[i]->name;
+            if (strstr(n, "attn_gemm") != nullptr) {
+                fprintf(stderr, "[alloc-dump] %d %s %zu B\n", i, n, ggml_nbytes(graph->nodes[i]));
+            }
+        }
+    }
+
     ggml_backend_sched_split_graph(sched, graph);
+
+    const int64_t t_a1 = alloc_trace ? ggml_time_us() : 0;
 
     if (!ggml_backend_sched_alloc_splits(sched)) {
         return false;
+    }
+
+    if (alloc_trace) {
+        fprintf(stderr, "[alloc-trace] nodes = %d, splits = %d, split = %.2f ms, alloc = %.2f ms\n",
+                graph->n_nodes, sched->n_splits, (t_a1 - t_a0)/1000.0, (ggml_time_us() - t_a1)/1000.0);
     }
 
     sched->is_alloc = true;

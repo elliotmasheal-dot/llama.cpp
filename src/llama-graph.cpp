@@ -3228,21 +3228,29 @@ ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
     ggml_tensor * vt = ggml_cont(ctx0, ggml_transpose(ctx0, v_conv));
     cb(vt, "attn_gemm_vt", il);
 
-    // split the queries so that one score buffer stays around LLAMA_ATTN_GEMM_BUDGET f32 elements
-    static const int64_t score_budget = getenv("LLAMA_ATTN_GEMM_BUDGET") ? atoll(getenv("LLAMA_ATTN_GEMM_BUDGET")) : (16LL << 20);
-    static const int64_t max_blocks   = getenv("LLAMA_ATTN_GEMM_BLOCKS") ? atoll(getenv("LLAMA_ATTN_GEMM_BLOCKS")) : 16;
-    int64_t qb = score_budget / std::max<int64_t>(1, n_kv * nh);
-    qb = std::max<int64_t>(qb, (n_q + max_blocks - 1) / max_blocks);
+    // split the queries into a fixed number of blocks. the block count decides the graph's node
+    // count: with a node count that does not depend on the KV length or the exact ubatch size,
+    // ggml-alloc reuses its reservation instead of re-packing the graph on every prompt ubatch
+    // (measured: a re-pack costs 15-615 ms per pass and dominates the prefill once it happens).
+    static const int64_t max_blocks = getenv("LLAMA_ATTN_GEMM_BLOCKS") ? atoll(getenv("LLAMA_ATTN_GEMM_BLOCKS")) : 16;
+    // hard cap on the score buffer for very long prompts (raising qb here changes the block count,
+    // which is fine: such prompts are beyond the reserved KV length anyway)
+    static const int64_t score_cap  = getenv("LLAMA_ATTN_GEMM_BUDGET") ? atoll(getenv("LLAMA_ATTN_GEMM_BUDGET")) : (64LL << 20);
+    int64_t qb = (n_q + max_blocks - 1) / max_blocks;
+    if (qb * n_kv * nh > score_cap) {
+        qb = score_cap / std::max<int64_t>(1, n_kv * nh);
+    }
     qb = std::max<int64_t>(8, std::min<int64_t>(n_q, qb));
     qb = ((qb + 7)/8)*8;
     qb = std::min<int64_t>(qb, n_q);
 
     {
         static bool logged = false;
-        if (!logged) {
+        static const bool dbg = getenv("LLAMA_ATTN_GEMM_DEBUG") != nullptr;
+        if (!logged || dbg) {
             logged = true;
-            LLAMA_LOG_INFO("%s: GEMM prefill attention: n_q = %d, n_kv = %d, n_head = %d, n_head_kv = %d, q_block = %d\n",
-                    __func__, (int) n_q, (int) n_kv, (int) nh, (int) nh_kv, (int) qb);
+            LLAMA_LOG_INFO("%s: GEMM prefill attention: n_q = %d, n_kv = %d (full %d), n_head = %d, n_head_kv = %d, q_block = %d, reserve = %d\n",
+                    __func__, (int) n_q, (int) n_kv, (int) n_kv_full, (int) nh, (int) nh_kv, (int) qb, (int) res->is_reserve);
         }
     }
 
