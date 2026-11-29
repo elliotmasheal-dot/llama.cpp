@@ -476,6 +476,13 @@ struct node_alloc {
     struct tensor_alloc src[GGML_MAX_SRC];
 };
 
+// largest size ever reserved for each node slot of one graph shape
+struct galloc_floor_set {
+    int n_nodes;
+    int n_leafs;
+    size_t * dst; // [n_nodes]
+};
+
 struct ggml_gallocr {
     ggml_backend_buffer_type_t * bufts; // [n_buffers]
     struct vbuffer ** buffers; // [n_buffers]
@@ -490,6 +497,14 @@ struct ggml_gallocr {
 
     struct leaf_alloc * leaf_allocs; // [n_leafs]
     int n_leafs;
+
+    // per-shape floors: a graph whose tensors grow (e.g. an attention score buffer that scales with
+    // the context length) then fits inside the previous worst-case reservation instead of forcing
+    // the scheduler to re-pack the whole graph, which also synchronises all backends. keyed by shape
+    // so the prompt floors survive the token graphs the scheduler interleaves.
+    struct galloc_floor_set * floors;
+    int n_floors;
+    size_t * dst_floor; // floors of the shape currently packed, [n_nodes]
 };
 
 ggml_gallocr_t ggml_gallocr_new_n(ggml_backend_buffer_type_t * bufts, int n_bufs) {
@@ -573,6 +588,10 @@ void ggml_gallocr_free(ggml_gallocr_t galloc) {
     free(galloc->buf_tallocs);
     free(galloc->node_allocs);
     free(galloc->leaf_allocs);
+    for (int i = 0; i < galloc->n_floors; ++i) {
+        free(galloc->floors[i].dst);
+    }
+    free(galloc->floors);
     free(galloc);
 }
 
@@ -617,7 +636,7 @@ static void ggml_gallocr_free_extra_space(ggml_gallocr_t galloc, struct ggml_ten
     }
 }
 
-static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id) {
+static void ggml_gallocr_allocate_node(ggml_gallocr_t galloc, struct ggml_tensor * node, int buffer_id, size_t size_floor) {
     GGML_ASSERT(buffer_id >= 0);
     struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
 
@@ -721,7 +740,7 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
     // these may be tensors that the application is not using in the graph, but may still want to allocate for other purposes
     for (int i = 0; i < graph->n_leafs; i++) {
         struct ggml_tensor * leaf = graph->leafs[i];
-        ggml_gallocr_allocate_node(galloc, leaf, get_node_buffer_id(leaf_buffer_ids, i));
+        ggml_gallocr_allocate_node(galloc, leaf, get_node_buffer_id(leaf_buffer_ids, i), 0);
     }
 
     // count number of children and views
@@ -739,7 +758,7 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
         }
 
         if (node->flags & GGML_TENSOR_FLAG_INPUT) {
-            ggml_gallocr_allocate_node(galloc, graph->nodes[i], get_node_buffer_id(node_buffer_ids, i));
+            ggml_gallocr_allocate_node(galloc, graph->nodes[i], get_node_buffer_id(node_buffer_ids, i), galloc->dst_floor ? galloc->dst_floor[i] : 0);
         }
 
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -752,7 +771,7 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
 
             // allocate explicit inputs
             if (src->flags & GGML_TENSOR_FLAG_INPUT) {
-                ggml_gallocr_allocate_node(galloc, src, get_node_buffer_id(node_buffer_ids, i));
+                ggml_gallocr_allocate_node(galloc, src, get_node_buffer_id(node_buffer_ids, i), 0);
             }
         }
     }
@@ -768,11 +787,11 @@ static void ggml_gallocr_alloc_graph_impl(ggml_gallocr_t galloc, struct ggml_cgr
             if (parent == NULL) {
                 continue;
             }
-            ggml_gallocr_allocate_node(galloc, parent, buffer_id);
+            ggml_gallocr_allocate_node(galloc, parent, buffer_id, 0);
         }
 
         // allocate node
-        ggml_gallocr_allocate_node(galloc, node, buffer_id);
+        ggml_gallocr_allocate_node(galloc, node, buffer_id, galloc->dst_floor ? galloc->dst_floor[i] : 0);
 
         AT_PRINTF("exec: %s (%s) <= ", ggml_op_desc(node), node->name);
         for (int j = 0; j < GGML_MAX_SRC; j++) {
@@ -836,13 +855,48 @@ static bool ggml_gallocr_reserve_n_impl(
         GGML_ASSERT(galloc->hash_values != NULL);
     }
 
+    // select the size floors of this graph shape (create the set on first use)
+    {
+        struct galloc_floor_set * fl = NULL;
+        for (int i = 0; i < galloc->n_floors; ++i) {
+            // the floors are indexed by node position; the leaf count can differ between the
+            // reserve graph and the runtime graphs (output rows), so it is not part of the key
+            if (galloc->floors[i].n_nodes == graph->n_nodes) {
+                fl = &galloc->floors[i];
+                break;
+            }
+        }
+        if (fl == NULL) {
+            galloc->floors = realloc(galloc->floors, (galloc->n_floors + 1)*sizeof(*galloc->floors));
+            GGML_ASSERT(galloc->floors != NULL);
+            fl = &galloc->floors[galloc->n_floors++];
+            fl->n_nodes = graph->n_nodes;
+            fl->n_leafs = graph->n_leafs;
+            fl->dst = calloc(graph->n_nodes > 0 ? graph->n_nodes : 1, sizeof(size_t));
+            GGML_ASSERT(fl->dst != NULL);
+        }
+        galloc->dst_floor = fl->dst;
+    }
+
     // reset allocators
     for (int i = 0; i < galloc->n_buffers; i++) {
         ggml_dyn_tallocr_reset(galloc->buf_tallocs[i]);
     }
 
-    // allocate in hash table
+    // allocate in hash table (the packing keeps the previous worst case of each node slot)
     ggml_gallocr_alloc_graph_impl(galloc, graph, node_buffer_ids, leaf_buffer_ids);
+
+    // fold this graph's node sizes into the floors
+    for (int i = 0; i < graph->n_nodes; i++) {
+        struct ggml_tensor * node = graph->nodes[i];
+        if (!node->view_src && !node->data) {
+            struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
+            size_t sz = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+            if (galloc->dst_floor[i] < sz) {
+                galloc->dst_floor[i] = sz;
+            }
+        }
+    }
 
     // set the node_allocs from the hash table
     if (galloc->n_nodes < graph->n_nodes) {
@@ -862,7 +916,7 @@ static bool ggml_gallocr_reserve_n_impl(
             struct hash_node * hn = ggml_gallocr_hash_get(galloc, node);
             node_alloc->dst.buffer_id = hn->buffer_id;
             node_alloc->dst.addr = hn->addr;
-            node_alloc->dst.size_max  = ggml_backend_buft_get_alloc_size(galloc->bufts[hn->buffer_id], node);
+            node_alloc->dst.size_max  = galloc->dst_floor[i]; // the packed worst case of this slot
         }
         for (int j = 0; j < GGML_MAX_SRC; j++) {
             struct ggml_tensor * src = node->src[j];

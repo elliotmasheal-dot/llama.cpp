@@ -3189,8 +3189,11 @@ ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
     static const int64_t kv_reserve_cap = getenv("LLAMA_KV_RESERVE_CAP") ? atoll(getenv("LLAMA_KV_RESERVE_CAP")) : 12288;
     const int64_t n_kv = res->is_reserve && kv_reserve_cap > 0 ? std::min(n_kv_full, kv_reserve_cap) : n_kv_full;
 
-    if (n_kv < n_kv_full) {
-        // views over the first n_kv columns (the reserve graph is never executed)
+    {
+        // always go through a view: during the reserve pass this truncates the KV length to the cap
+        // (the reserve graph is never executed), at runtime it is the identity view. doing it on
+        // both paths keeps the graph node sequence - and therefore the allocator reservation -
+        // identical between the reserve and the runtime graphs
         const int64_t nb1 = k->nb[1], nb2 = k->nb[2];
         k = ggml_view_3d(ctx0, k, hsk, n_kv, nh_kv, nb1, nb2, 0);
         v = ggml_view_3d(ctx0, v, hsk, n_kv, nh_kv, nb1, nb2, 0);

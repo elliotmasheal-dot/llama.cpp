@@ -1891,6 +1891,18 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
                     (ggml_time_us() - t_start_us)/1000.0, (int) ubatch.n_tokens, ggml_graph_n_nodes(gf), (void *) this);
         }
 
+        if (const char * dump_path = getenv("LLAMA_GRAPH_DUMP")) {
+            FILE * f = fopen(dump_path, "a");
+            if (f && gf) {
+                fprintf(f, "== runtime n_tokens=%d n_nodes=%d ctx=%p\n", (int) ubatch.n_tokens, ggml_graph_n_nodes(gf), (void *) this);
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    ggml_tensor * t = ggml_graph_node(gf, i);
+                    fprintf(f, "%d\t%s\t%s\n", i, ggml_op_desc(t), t->name);
+                }
+            }
+            if (f) fclose(f);
+        }
+
         if (!gf) {
             LLAMA_LOG_ERROR("%s: failed to initialize graph\n", __func__);
             ret = GGML_STATUS_FAILED;
@@ -1928,7 +1940,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         }
     }
 
-    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1);
+    // the speculative draft mirrors prompt ubatches after the target's batches: submitting its graph
+    // asynchronously (with the GPU-side wait on the target's h_nextn write) keeps the host from
+    // stalling on the target's batch before the next one is queued
+    static const bool mirror_async_enabled = getenv("LLAMA_SPEC_ASYNC_MIRROR") != nullptr;
+    const bool mirror_async = mirror_async_enabled && cparams.ctx_type == LLAMA_CONTEXT_TYPE_MTP && ubatch.n_tokens >= 512;
+
+    static const bool gb_trace_compute = getenv("LLAMA_GRAPH_BUILD_TRACE") != nullptr;
+    const auto t_compute_us = gb_trace_compute ? ggml_time_us() : 0;
+
+    const auto status = graph_compute(res->get_gf(), ubatch.n_tokens > 1 && !mirror_async);
+
+    if (gb_trace_compute) {
+        LLAMA_LOG_INFO("%s: graph compute time: %.3f ms (n_tokens = %d, async = %d, ctx = %p)\n", __func__,
+                (ggml_time_us() - t_compute_us)/1000.0, (int) ubatch.n_tokens, (int) mirror_async, (void *) this);
+    }
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: failed to compute graph, compute status: %d\n", __func__, status);
         ret = status;
@@ -3086,6 +3112,20 @@ ggml_cgraph * llama_context::graph_reserve(
     res->is_reserve = true;
 
     auto * gf = model.build_graph(gparams);
+
+    if (const char * dump_path = getenv("LLAMA_GRAPH_DUMP")) {
+        FILE * f = fopen(dump_path, "a");
+        if (f) {
+            fprintf(f, "== reserve n_tokens=%u n_nodes=%d\n", n_tokens, gf ? ggml_graph_n_nodes(gf) : -1);
+            if (gf) {
+                for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
+                    ggml_tensor * t = ggml_graph_node(gf, i);
+                    fprintf(f, "%d\t%s\t%s\n", i, ggml_op_desc(t), t->name);
+                }
+            }
+            fclose(f);
+        }
+    }
 
     // check the graph before scheduling: cross-backend copies break the producer chain that the check follows
     if (!hadamard_verified && gf && (!model.hdmd.rot.empty() || !model.hdmd.inv.empty())) {
