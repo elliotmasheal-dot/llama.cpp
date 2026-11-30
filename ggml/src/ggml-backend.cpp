@@ -1352,6 +1352,12 @@ static int ggml_backend_sched_backend_from_buffer(ggml_backend_sched_t sched, co
 
     // find highest prio backend that supports the buffer type and the op
     for (int i = 0; i < sched->n_backends; i++) {
+        if (getenv("GGML_SCHED_BUF_TRACE") && op->op == GGML_OP_MUL_MAT_ID) {
+            fprintf(stderr, "[buf-trace] b=%d buft_ok=%d op_ok=%d buft=%s op=%s n=%lld\n",
+                    i, (int) ggml_backend_supports_buft(sched->backends[i], buffer->buft),
+                    (int) ggml_backend_supports_op(sched->backends[i], op),
+                    ggml_backend_buft_name(buffer->buft), op->name, (long long) op->src[1]->ne[1]);
+        }
         if (ggml_backend_supports_buft(sched->backends[i], buffer->buft) &&
             ggml_backend_supports_op(sched->backends[i], op)) {
             return i;
