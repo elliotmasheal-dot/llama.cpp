@@ -3701,6 +3701,48 @@ llm_graph_cb llama_context::graph_get_cb() const {
             ggml_set_name(cur, name);
         }
 
+        // small batches: compute the MoE of the host layers on the CPU. their weights live in a
+        // host buffer, so the CPU reads them directly from RAM; leaving the op on the device makes
+        // the scheduler upload every used expert over PCIe for every layer (~1.6 GB per decode
+        // round), which is several times slower than the local read
+        static const int64_t moe_cpu_decode_max = getenv("LLAMA_MOE_CPU_DECODE_MAX") ?
+            atoll(getenv("LLAMA_MOE_CPU_DECODE_MAX")) : 64;
+        if (moe_cpu_decode_max > 0 && (int64_t) ubatch.n_tokens <= moe_cpu_decode_max &&
+            cur->op == GGML_OP_MUL_MAT_ID && cur->src[0] != nullptr) {
+            // the weights of the host layers live in a host buffer; views (fused expert tensors)
+            // inherit it through their view source
+            struct ggml_tensor * w = cur->src[0];
+            while (w->buffer == nullptr && w->view_src != nullptr) {
+                w = w->view_src;
+            }
+            const bool host_weight = w->buffer != nullptr &&
+                ggml_backend_buft_is_host(ggml_backend_buffer_get_type(w->buffer));
+            if (host_weight) {
+                for (const auto & backend : backends) {
+                    auto dev = ggml_backend_get_device(backend.get());
+                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU &&
+                        ggml_backend_supports_op(backend.get(), cur)) {
+                        ggml_backend_sched_set_tensor_backend(sched.get(), cur, backend.get());
+                        break;
+                    }
+                }
+            }
+            if (getenv("LLAMA_MOE_CPU_DECODE_TRACE")) {
+                int n_cpu = 0, n_sup = 0;
+                for (const auto & backend : backends) {
+                    auto dev = ggml_backend_get_device(backend.get());
+                    if (dev && ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+                        n_cpu++;
+                        n_sup += ggml_backend_supports_op(backend.get(), cur) ? 1 : 0;
+                    }
+                }
+                fprintf(stderr, "[moe-cpu] node %s op=%s host_weight=%d buf=%s cpu=%d sup=%d\n", cur->name,
+                        ggml_op_name(cur->op), (int) host_weight,
+                        w->buffer ? ggml_backend_buft_name(ggml_backend_buffer_get_type(w->buffer)) : "null",
+                        n_cpu, n_sup);
+            }
+        }
+
         // - norm may be automatically assigned to the backend of the previous layer, increasing data transfer between backends
         // - force the last op of the layer on the specified backend to avoid running it on the backend of the next layer due to scheduling
         // FIXME: fix in ggml_backend_sched

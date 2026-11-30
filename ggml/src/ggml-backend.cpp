@@ -1378,6 +1378,32 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
 
 // returns the backend that should be used for the node based on the current locations
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
+    // small-batch MoE with host-resident experts: run it on the CPU. the weights are host memory,
+    // so the CPU reads them in place; a device assignment would instead upload every used expert
+    // over the bus for every layer (about 1.6 GiB per speculative decode round), which dominates
+    // the round time at long contexts
+    static const int64_t moe_cpu_max = getenv("GGML_SCHED_MOE_CPU_MAX") ?
+        atoll(getenv("GGML_SCHED_MOE_CPU_MAX")) : 64;
+    if (moe_cpu_max > 0 && tensor->op == GGML_OP_MUL_MAT_ID &&
+        tensor->src[0] != nullptr && tensor->src[1] != nullptr) {
+        struct ggml_tensor * w = tensor->src[0];
+        while (w->buffer == nullptr && w->view_src != nullptr) {
+            w = w->view_src;
+        }
+        const bool ok = w->buffer != nullptr && w->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            ggml_backend_buffer_is_host(w->buffer) && tensor->src[1]->ne[1] <= moe_cpu_max;
+        if (getenv("GGML_SCHED_MOE_TRACE") && tensor->src[1]->ne[1] <= 64) {
+            fprintf(stderr, "[moe-rule] %s n=%lld buf=%s usage=%d host=%d ok=%d\n", tensor->name,
+                    (long long) tensor->src[1]->ne[1],
+                    w->buffer ? ggml_backend_buft_name(w->buffer->buft) : "null",
+                    w->buffer ? (int) w->buffer->usage : -1,
+                    w->buffer ? (int) ggml_backend_buffer_is_host(w->buffer) : 0, (int) ok);
+        }
+        if (ok) {
+            return sched->n_backends - 1; // last backend (assumed CPU)
+        }
+    }
+
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {
@@ -1572,6 +1598,9 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     for (int i = 0; i < graph->n_nodes; i++) {
         struct ggml_tensor * node = graph->nodes[i];
         int * node_backend_id = &tensor_backend_id(node);
+        if (node->op == GGML_OP_MUL_MAT_ID && getenv("GGML_SCHED_ID_TRACE")) {
+            fprintf(stderr, "[id-trace] %s preset=%d\n", node->name, *node_backend_id);
+        }
         // do not overwrite user assignments
         if (*node_backend_id == -1) {
             *node_backend_id = ggml_backend_sched_backend_id_from_cur(sched, node);
@@ -2784,14 +2813,20 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
     }
 
     if (alloc_trace) {
-        int n_copies = 0;
+        int n_copies = 0, n_moe_cpu = 0, n_moe = 0;
         for (int i = 0; i < graph->n_nodes; ++i) {
             if (strchr(graph->nodes[i]->name, '#') != nullptr) {
                 ++n_copies;
             }
+            if (graph->nodes[i]->op == GGML_OP_MUL_MAT_ID) {
+                ++n_moe;
+                if (sched->node_backend_ids[i] == sched->n_backends - 1) {
+                    ++n_moe_cpu;
+                }
+            }
         }
-        fprintf(stderr, "[alloc-trace] nodes = %d, leafs = %d, copy nodes = %d, splits = %d, split = %.2f ms, alloc = %.2f ms\n",
-                graph->n_nodes, graph->n_leafs, n_copies, sched->n_splits, (t_a1 - t_a0)/1000.0, (ggml_time_us() - t_a1)/1000.0);
+        fprintf(stderr, "[alloc-trace] nodes = %d, leafs = %d (hash %d), copy nodes = %d, moe = %d (cpu %d), splits = %d, split = %.2f ms, alloc = %.2f ms\n",
+                graph->n_nodes, graph->n_leafs, (int) sched->hash_set.size, n_copies, n_moe, n_moe_cpu, sched->n_splits, (t_a1 - t_a0)/1000.0, (ggml_time_us() - t_a1)/1000.0);
     }
 
     sched->is_alloc = true;
