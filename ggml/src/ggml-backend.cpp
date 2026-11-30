@@ -2394,10 +2394,18 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
     int64_t us_sync_g = 0, us_copy_g = 0, us_submit_g = 0;
     int64_t us_backend_g[GGML_SCHED_MAX_BACKENDS] = {0};
 
+    static const bool trace_split = getenv("GGML_SCHED_SPLIT_TRACE") != nullptr;
+    struct trace_split_row { int id; const char * backend; int inputs; int presync; double sync, copy, submit; };
+    std::vector<trace_split_row> trace_split_rows;
+
     for (int split_id = 0; split_id < sched->n_splits; split_id++) {
         struct ggml_backend_sched_split * split = &splits[split_id];
         int split_backend_id = split->backend_id;
         ggml_backend_t split_backend = sched->backends[split_backend_id];
+
+        const int64_t sp_sync0   = trace_split ? us_sync_g   : 0;
+        const int64_t sp_copy0   = trace_split ? us_copy_g   : 0;
+        const int64_t sp_submit0 = trace_split ? us_submit_g : 0;
 
         // ensure the previous split's async work has completed before we start
         // this split, the allocator may have reused buffer regions across splits
@@ -2549,6 +2557,20 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
 
         prev_backend_id = split_backend_id;
+
+        if (trace_split) {
+            trace_split_rows.push_back({ split_id, ggml_backend_name(split_backend), split->n_inputs,
+                    (int) sched->split_inputs_presynced,
+                    (us_sync_g - sp_sync0)/1000.0, (us_copy_g - sp_copy0)/1000.0, (us_submit_g - sp_submit0)/1000.0 });
+        }
+    }
+
+    // outside the timed loop: the unbuffered stderr writes would otherwise land in the next split's sync time
+    if (trace_split) {
+        for (const auto & r : trace_split_rows) {
+            fprintf(stderr, "[split] %3d %-10s inputs=%d presync=%d | sync %7.3f ms | copies %7.3f ms | submit %7.3f ms\n",
+                    r.id, r.backend, r.inputs, r.presync, r.sync, r.copy, r.submit);
+        }
     }
 
     if (trace) {
