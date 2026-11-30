@@ -17512,6 +17512,17 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
 
 static bool ggml_backend_vk_device_supports_buft(ggml_backend_dev_t dev, ggml_backend_buffer_type_t buft) {
     if (buft->iface.get_name != ggml_backend_vk_buffer_type_name) {
+        // the host buffer types of this device are host-imported memory that the compute kernels
+        // address like any other buffer (the host-visible KV path already relies on this), so an
+        // op whose weights live there can run on this device without a copy
+        static const bool host_buft_compute = getenv("GGML_VK_HOST_BUFT_COMPUTE") != nullptr;
+        if (host_buft_compute) {
+            ggml_backend_vk_device_context * ctx = (ggml_backend_vk_device_context *)dev->context;
+            ggml_backend_vk_buffer_type_context * bctx = (ggml_backend_vk_buffer_type_context *)buft->context;
+            if (bctx != nullptr && bctx->device->idx == ctx->device && ggml_backend_buft_is_host(buft)) {
+                return true;
+            }
+        }
         return false;
     }
 
