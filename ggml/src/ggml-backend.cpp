@@ -2733,6 +2733,7 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     if (getenv("GGML_SCHED_ALLOC_TRACE")) {
         int n_copies = 0;
+        int n_cpu_splits = 0, n_inputs_cpu = 0;
         for (int i = 0; i < sched->graph.n_nodes; ++i) {
             const char * nm = sched->graph.nodes[i]->name;
             if (strchr(nm, '#') != nullptr) {
@@ -2742,7 +2743,14 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
                 ++n_copies;
             }
         }
-        fprintf(stderr, "[alloc-trace] reserve: nodes = %d, leafs = %d, copy nodes = %d\n", sched->graph.n_nodes, sched->graph.n_leafs, n_copies);
+        for (int i = 0; i < sched->n_splits; ++i) {
+            if (sched->splits[i].backend_id == sched->n_backends - 1) {
+                ++n_cpu_splits;
+                n_inputs_cpu += sched->splits[i].n_inputs;
+            }
+        }
+        fprintf(stderr, "[alloc-trace] reserve: nodes = %d, leafs = %d, copy nodes = %d, splits = %d (cpu %d, cpu inputs %d)\n",
+                sched->graph.n_nodes, sched->graph.n_leafs, n_copies, sched->n_splits, n_cpu_splits, n_inputs_cpu);
     }
 
     if (!ggml_gallocr_reserve_n(sched->galloc, &sched->graph, sched->node_backend_ids, sched->leaf_backend_ids)) {
