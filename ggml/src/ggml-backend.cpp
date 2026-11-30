@@ -1378,49 +1378,6 @@ static char causes[GGML_DEFAULT_GRAPH_SIZE*16 + GGML_SCHED_MAX_SPLITS_DEBUG*GGML
 
 // returns the backend that should be used for the node based on the current locations
 static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, struct ggml_tensor * tensor) {
-    // small-batch MoE with host-resident experts: run it on the CPU. the weights are host memory,
-    // so the CPU reads them in place; a device assignment would instead upload every used expert
-    // over the bus for every layer (about 1.6 GiB per speculative decode round), which dominates
-    // the round time at long contexts
-    static const int64_t moe_cpu_max = getenv("GGML_SCHED_MOE_CPU_MAX") ?
-        atoll(getenv("GGML_SCHED_MOE_CPU_MAX")) : 0;
-    if (moe_cpu_max > 0 && tensor->op == GGML_OP_MUL_MAT_ID &&
-        tensor->src[0] != nullptr && tensor->src[1] != nullptr) {
-        struct ggml_tensor * w = tensor->src[0];
-        while (w->buffer == nullptr && w->view_src != nullptr) {
-            w = w->view_src;
-        }
-        const bool ok = w->buffer != nullptr && w->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-            ggml_backend_buffer_is_host(w->buffer) && tensor->src[1]->ne[1] <= moe_cpu_max;
-        if (getenv("GGML_SCHED_MOE_TRACE") && tensor->src[1]->ne[1] <= 64) {
-            fprintf(stderr, "[moe-rule] %s n=%lld buf=%s usage=%d host=%d ok=%d\n", tensor->name,
-                    (long long) tensor->src[1]->ne[1],
-                    w->buffer ? ggml_backend_buft_name(w->buffer->buft) : "null",
-                    w->buffer ? (int) w->buffer->usage : -1,
-                    w->buffer ? (int) ggml_backend_buffer_is_host(w->buffer) : 0, (int) ok);
-        }
-        if (ok) {
-            return sched->n_backends - 1; // last backend (assumed CPU)
-        }
-    }
-
-    // small-batch MoE with host weights: prefer the accelerator. the split into GPU(attention,
-    // gate/up) - CPU(down) - GPU(next layer) costs a submission round trip per layer, which is
-    // more than uploading the few used experts (a few MB) and computing them next to the rest of
-    // the layer
-    if (moe_cpu_max > 0 && tensor->op == GGML_OP_MUL_MAT_ID &&
-        tensor->src[0] != nullptr && tensor->src[1] != nullptr && tensor->src[1]->ne[1] <= moe_cpu_max) {
-        struct ggml_tensor * w = tensor->src[0];
-        while (w->buffer == nullptr && w->view_src != nullptr) {
-            w = w->view_src;
-        }
-        if (w->buffer != nullptr && w->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
-            ggml_backend_buffer_is_host(w->buffer) &&
-            ggml_backend_supports_op(sched->backends[0], tensor)) {
-            return 0; // first backend (the accelerator)
-        }
-    }
-
     // assign pre-allocated nodes to their backend
     int cur_backend_id = ggml_backend_sched_backend_from_buffer(sched, tensor, tensor);
     if (cur_backend_id != -1) {
