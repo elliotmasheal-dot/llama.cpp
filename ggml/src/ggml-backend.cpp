@@ -2735,6 +2735,21 @@ bool ggml_backend_sched_reserve(ggml_backend_sched_t sched, struct ggml_cgraph *
 
     ggml_backend_sched_synchronize(sched);
 
+    // place the graph inputs on the first backend before splitting, so that the reserved graph has
+    // the same structure as the runtime graphs (whose inputs end up on that backend through the
+    // allocator). without this the reserve registers a copy of every input for every split that
+    // consumes it, which makes the reservation larger than any runtime graph: every pass then has
+    // to be re-packed
+    if (getenv("GGML_SCHED_RESERVE_INPUTS_ACCEL")) {
+        for (int i = 0; i < measure_graph->n_leafs; ++i) {
+            struct ggml_tensor * leaf = measure_graph->leafs[i];
+            if ((leaf->flags & GGML_TENSOR_FLAG_INPUT) && leaf->buffer == nullptr &&
+                ggml_backend_supports_buft(sched->backends[0], sched->bufts[0])) {
+                tensor_backend_id(leaf) = 0;
+            }
+        }
+    }
+
     ggml_backend_sched_split_graph(sched, measure_graph);
 
     if (getenv("GGML_SCHED_ALLOC_TRACE")) {
