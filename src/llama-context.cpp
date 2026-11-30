@@ -1850,7 +1850,14 @@ bool llama_context::set_adapter_cvec(
 }
 
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
-    if (mctx && !mctx->apply()) {
+    static const bool mem_trace = getenv("LLAMA_GRAPH_BUILD_TRACE") != nullptr;
+    const int64_t t_apply_us = mem_trace ? ggml_time_us() : 0;
+    const bool apply_ok = !mctx || mctx->apply();
+    if (mem_trace) {
+        LLAMA_LOG_INFO("%s: memory apply time: %.3f ms (n_tokens = %d, ctx = %p)\n", __func__,
+                (ggml_time_us() - t_apply_us)/1000.0, (int) ubatch.n_tokens, (void *) this);
+    }
+    if (mctx && !apply_ok) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
