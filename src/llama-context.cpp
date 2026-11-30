@@ -2426,6 +2426,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     // ordering for the h_nextn device buffer, as for the layer input buffer
     llama_context * state_src     = has_state_row ? cparams.ctx_state_src : nullptr;
     ggml_backend_t  state_backend = nullptr;
+    const int64_t t_state_sync = dec_trace ? ggml_time_us() : 0;
     if (state_src) {
         state_backend = backend_from_dev(state_src->h_nextn_dev_dev);
         if (state_src->ev_h_nextn_written_recorded) {
@@ -2433,6 +2434,10 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
         } else {
             state_src->synchronize();
         }
+    }
+    if (dec_trace && state_src) {
+        LLAMA_LOG_INFO("%s: state sync time: %.3f ms (recorded = %d, ctx = %p)\n", __func__,
+                (ggml_time_us() - t_state_sync)/1000.0, (int) state_src->ev_h_nextn_written_recorded, (void *) this);
     }
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
