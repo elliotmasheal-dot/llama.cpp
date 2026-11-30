@@ -2340,8 +2340,16 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
     llama_memory_context_ptr mctx;
 
+    static const bool dec_trace = getenv("LLAMA_GRAPH_BUILD_TRACE") != nullptr;
+    const int64_t t_dec0 = dec_trace ? ggml_time_us() : 0;
+
     while (true) {
+        const int64_t t_init = dec_trace ? ggml_time_us() : 0;
         mctx = memory->init_batch(*balloc, cparams.n_ubatch, embd_all);
+        if (dec_trace) {
+            LLAMA_LOG_INFO("%s: init_batch time: %.3f ms (n_tokens = %d, ctx = %p)\n", __func__,
+                    (ggml_time_us() - t_init)/1000.0, (int) batch_inp.tokens.size(), (void *) this);
+        }
         if (!mctx) {
             return -2;
         }
@@ -2429,6 +2437,11 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
     const bool write_h_nextn = cparams.embeddings_nextn_dev && h_nextn_dev != nullptr;
     if (write_h_nextn && ev_h_nextn_read_recorded) {
         ggml_backend_event_wait(h_nextn_backend, ev_h_nextn_read.get());
+    }
+
+    if (dec_trace) {
+        LLAMA_LOG_INFO("%s: decode pre-loop time: %.3f ms (n_tokens = %d, ctx = %p)\n", __func__,
+                (ggml_time_us() - t_dec0)/1000.0, (int) batch_inp.tokens.size(), (void *) this);
     }
 
     do {
