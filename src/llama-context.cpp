@@ -1894,8 +1894,8 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
         gf = model.build_graph(gparams);
 
         if (gb_trace) {
-            LLAMA_LOG_INFO("%s: graph build time: %.3f ms (n_tokens = %d, nodes = %d, ctx = %p)\n", __func__,
-                    (ggml_time_us() - t_start_us)/1000.0, (int) ubatch.n_tokens, ggml_graph_n_nodes(gf), (void *) this);
+            LLAMA_LOG_INFO("%s: graph build time: %.3f ms (n_tokens = %d, n_outputs = %d, nodes = %d, ctx = %p)\n", __func__,
+                    (ggml_time_us() - t_start_us)/1000.0, (int) ubatch.n_tokens, (int) n_outputs, ggml_graph_n_nodes(gf), (void *) this);
         }
 
         if (const char * dump_path = getenv("LLAMA_GRAPH_DUMP")) {
@@ -5552,9 +5552,19 @@ size_t llama_state_seq_get_size_ext(llama_context * ctx, llama_seq_id seq_id, ll
 }
 
 size_t llama_state_seq_get_data_ext(llama_context * ctx, uint8_t * dst, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
+    static const bool trace = getenv("LLAMA_CKPT_TRACE") != nullptr;
+    const int64_t t_sync0 = trace ? ggml_time_us() : 0;
     ctx->synchronize();
+    const int64_t t_sync1 = trace ? ggml_time_us() : 0;
 
-    return ctx->state_seq_get_data(seq_id, dst, size, flags);
+    const size_t res = ctx->state_seq_get_data(seq_id, dst, size, flags);
+
+    if (trace) {
+        LLAMA_LOG_INFO("%s: synchronize = %.2f ms, state_seq_get_data = %.2f ms\n", __func__,
+                (t_sync1 - t_sync0)/1000.0, (ggml_time_us() - t_sync1)/1000.0);
+    }
+
+    return res;
 }
 size_t llama_state_seq_set_data_ext(llama_context * ctx, const uint8_t * src, size_t size, llama_seq_id seq_id, llama_state_seq_flags flags) {
     ctx->synchronize();

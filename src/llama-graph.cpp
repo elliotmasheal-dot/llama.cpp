@@ -3346,7 +3346,10 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         n_tokens >= gemm_min_tokens &&
         // below this the flash attention kernel is cheaper (no dequant of K/V, smaller working set)
         (k->ne[1] >= gemm_min_kv || res->is_reserve) &&
-        ubatch.n_seqs == 1 && ubatch.n_seqs_unq == 1 && ubatch.pos != nullptr &&
+        // a single unique sequence is enough: the MTP draft mirror splits one sequence into
+        // one token per sequence slot (n_seqs == n_tokens, n_seqs_unq == 1), and the mask
+        // below only depends on the positions
+        ubatch.n_seqs_unq == 1 && ubatch.pos != nullptr &&
         q->ne[3] == 1 && k->ne[3] == 1 && v->ne[3] == 1;
 
     static const bool gemm_debug = getenv("LLAMA_ATTN_GEMM_DEBUG") != nullptr;
@@ -3362,12 +3365,6 @@ ggml_tensor * llm_graph_context::build_attn_mha(
     // the causal mask generated in build_attn_gemm_prefill assumes that the ubatch is a contiguous
     // suffix of a single sequence, with the KV cells packed at their positions
     if (use_gemm_attn && !res->is_reserve) {
-        static const bool gemm_debug = getenv("LLAMA_ATTN_GEMM_DEBUG") != nullptr;
-        if (gemm_debug) {
-            fprintf(stderr, "[gemm-attn] n_tokens=%d n_seqs=%d n_seqs_unq=%d pos0=%d reserve=%d\n",
-                    (int) n_tokens, (int) ubatch.n_seqs, (int) ubatch.n_seqs_unq,
-                    ubatch.pos ? (int) ubatch.pos[0] : -1, (int) res->is_reserve);
-        }
         for (int64_t i = 1; i < n_tokens; ++i) {
             if (ubatch.pos[i] != ubatch.pos[i - 1] + 1) {
                 use_gemm_attn = false;
@@ -3380,6 +3377,11 @@ ggml_tensor * llm_graph_context::build_attn_mha(
         if (pos0 < 0 || k->ne[1] < pos0 + n_tokens || k->ne[1] > pos0 + n_tokens + 256) {
             use_gemm_attn = false;
         }
+    }
+    if (gemm_debug) {
+        fprintf(stderr, "[gemm-attn] n_tokens=%d n_seqs=%d n_seqs_unq=%d pos0=%d reserve=%d k_ne1=%d -> gemm=%d\n",
+                (int) n_tokens, (int) ubatch.n_seqs, (int) ubatch.n_seqs_unq,
+                ubatch.pos ? (int) ubatch.pos[0] : -1, (int) res->is_reserve, (int) k->ne[1], (int) use_gemm_attn);
     }
 
     if (use_gemm_attn) {

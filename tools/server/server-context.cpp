@@ -2721,10 +2721,23 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
+        static const bool ckpt_trace = getenv("LLAMA_CKPT_TRACE") != nullptr;
+        const int64_t t_ck0 = ckpt_trace ? ggml_time_us() : 0;
+
         cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const int64_t t_ck1 = ckpt_trace ? ggml_time_us() : 0;
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        const int64_t t_ck2 = ckpt_trace ? ggml_time_us() : 0;
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
+        const int64_t t_ck3 = ckpt_trace ? ggml_time_us() : 0;
+
+        if (ckpt_trace) {
+            SLT_INF(slot, "checkpoint timing: tgt = %.2f ms (%zu B), dft = %.2f ms (%zu B), spec = %.2f ms (%zu B)\n",
+                    (t_ck1 - t_ck0)/1000.0, cur.data_tgt.size(),
+                    (t_ck2 - t_ck1)/1000.0, cur.data_dft.size(),
+                    (t_ck3 - t_ck2)/1000.0, cur.data_spec.size());
+        }
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
@@ -4889,6 +4902,9 @@ private:
                 return;
             }
 
+            static const bool acc_trace = getenv("LLAMA_SPEC_ACCEPT_TRACE") != nullptr;
+            const int64_t t_acc0 = acc_trace ? ggml_time_us() : 0;
+
             // save the original draft size
             const size_t n_draft = slot.spec_draft.size();
 
@@ -5027,6 +5043,11 @@ private:
             slot.print_timings_tg();
 
             SLT_DBG(slot, "accepted %d/%d draft tokens, new n_tokens = %d\n", (int) n_accepted, (int) n_draft, slot.prompt.n_tokens());
+
+            if (acc_trace) {
+                SLT_INF(slot, "spec accept: %.2f ms (n_draft = %zu, accepted = %zu)\n",
+                        (ggml_time_us() - t_acc0)/1000.0, n_draft, n_accepted);
+            }
         });
     }
 

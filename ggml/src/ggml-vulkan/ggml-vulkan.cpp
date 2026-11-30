@@ -14772,11 +14772,15 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
 void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
     VK_LOG_DEBUG("ggml_vk_synchronize()");
 
+    static const bool sync_trace = getenv("GGML_VK_SYNC_TRACE") != nullptr;
+    const int64_t t_sync0 = sync_trace ? ggml_time_us() : 0;
+
     bool do_transfer = !ctx->compute_ctx.expired();
 
     if (ggml_vk_submit_transfer_ctx(ctx)) {
         ctx->submit_pending = true;
     }
+    const int64_t t_sync1 = sync_trace ? ggml_time_us() : 0;
 
     vk_context compute_ctx;
     vk_command_buffer* cmd_buf = nullptr;
@@ -14837,6 +14841,12 @@ void ggml_vk_synchronize(ggml_backend_vk_context * ctx) {
             memcpy(cpy.dst, cpy.src, cpy.n);
         }
         ctx->compute_ctx.reset();
+    }
+
+    if (sync_trace) {
+        fprintf(stderr, "[vk-sync] transfer submit = %.2f ms, compute submit+wait = %.2f ms (%s)\n",
+                (t_sync1 - t_sync0)/1000.0, (ggml_time_us() - t_sync1)/1000.0,
+                do_transfer ? "open ctx" : "no compute ctx");
     }
 }
 
