@@ -1383,7 +1383,7 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
     // over the bus for every layer (about 1.6 GiB per speculative decode round), which dominates
     // the round time at long contexts
     static const int64_t moe_cpu_max = getenv("GGML_SCHED_MOE_CPU_MAX") ?
-        atoll(getenv("GGML_SCHED_MOE_CPU_MAX")) : 64;
+        atoll(getenv("GGML_SCHED_MOE_CPU_MAX")) : 0;
     if (moe_cpu_max > 0 && tensor->op == GGML_OP_MUL_MAT_ID &&
         tensor->src[0] != nullptr && tensor->src[1] != nullptr) {
         struct ggml_tensor * w = tensor->src[0];
@@ -1401,6 +1401,23 @@ static int ggml_backend_sched_backend_id_from_cur(ggml_backend_sched_t sched, st
         }
         if (ok) {
             return sched->n_backends - 1; // last backend (assumed CPU)
+        }
+    }
+
+    // small-batch MoE with host weights: prefer the accelerator. the split into GPU(attention,
+    // gate/up) - CPU(down) - GPU(next layer) costs a submission round trip per layer, which is
+    // more than uploading the few used experts (a few MB) and computing them next to the rest of
+    // the layer
+    if (moe_cpu_max > 0 && tensor->op == GGML_OP_MUL_MAT_ID &&
+        tensor->src[0] != nullptr && tensor->src[1] != nullptr && tensor->src[1]->ne[1] <= moe_cpu_max) {
+        struct ggml_tensor * w = tensor->src[0];
+        while (w->buffer == nullptr && w->view_src != nullptr) {
+            w = w->view_src;
+        }
+        if (w->buffer != nullptr && w->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS &&
+            ggml_backend_buffer_is_host(w->buffer) &&
+            ggml_backend_supports_op(sched->backends[0], tensor)) {
+            return 0; // first backend (the accelerator)
         }
     }
 
@@ -2827,6 +2844,16 @@ bool ggml_backend_sched_alloc_graph(ggml_backend_sched_t sched, struct ggml_cgra
         }
         fprintf(stderr, "[alloc-trace] nodes = %d, leafs = %d (hash %d), copy nodes = %d, moe = %d (cpu %d), splits = %d, split = %.2f ms, alloc = %.2f ms\n",
                 graph->n_nodes, graph->n_leafs, (int) sched->hash_set.size, n_copies, n_moe, n_moe_cpu, sched->n_splits, (t_a1 - t_a0)/1000.0, (ggml_time_us() - t_a1)/1000.0);
+        if (getenv("GGML_SCHED_SPLIT_TRACE")) {
+            for (int i = 0; i < sched->n_splits; ++i) {
+                const auto & sp = sched->splits[i];
+                fprintf(stderr, "[split-trace] split %d backend %d: nodes %d..%d ops %s .. %s (%d nodes)\n",
+                        i, sp.backend_id, sp.i_start, sp.i_end - 1,
+                        sp.i_start < sp.i_end ? graph->nodes[sp.i_start]->name : "-",
+                        sp.i_start < sp.i_end ? graph->nodes[sp.i_end - 1]->name : "-",
+                        sp.i_end - sp.i_start);
+            }
+        }
     }
 
     sched->is_alloc = true;
