@@ -14101,6 +14101,11 @@ void ggml_vk_cleanup(ggml_backend_vk_context * ctx) {
     }
     ctx->upload_staging_idx  = 0;
     ctx->upload_staging_size = 0;
+    for (auto & slot : ctx->download_free) {
+        ggml_vk_destroy_buffer(slot);
+    }
+    ctx->download_free.clear();
+    ctx->deferred_read_count = 0;
     ggml_vk_destroy_buffer(ctx->sync_staging);
 
     ctx->prealloc_y_last_pipeline_used = nullptr;
@@ -14695,6 +14700,68 @@ static void ggml_backend_vk_get_tensor_2d_async(ggml_backend_t backend, const gg
 static void ggml_backend_vk_get_tensor_async(ggml_backend_t backend, const ggml_tensor * tensor, void * data, size_t offset, size_t size) {
     VK_LOG_DEBUG("ggml_backend_vk_get_tensor_async(" << size << ")");
     ggml_backend_vk_get_tensor_2d_async(backend, tensor, data, offset, size, 1, size, size);
+}
+
+// readback ordered by `event`: the DMA is recorded on the current compute submission (which the
+// event record submits), so the GPU->CPU handoff costs one submission instead of a full device
+// synchronize. a pageable destination is staged and copied to `data` when the event is synchronized.
+static void ggml_backend_vk_get_tensor_async_event(ggml_backend_t backend, const ggml_tensor * tensor, void * data,
+                                                   size_t offset, size_t size, ggml_backend_event_t event) {
+    VK_LOG_DEBUG("ggml_backend_vk_get_tensor_async_event(" << size << ")");
+    ggml_backend_vk_context * ctx = (ggml_backend_vk_context *)backend->context;
+    if (size == 0) {
+        return;
+    }
+
+    static const bool disabled = getenv("GGML_VK_DISABLE_DEFERRED_READ") != nullptr;
+    const ggml_backend_buffer_t tensor_buf = tensor->view_src ? tensor->view_src->buffer : tensor->buffer;
+    if (disabled || tensor_buf == nullptr || !ggml_backend_buffer_is_vk(tensor_buf)) {
+        ggml_backend_vk_get_tensor_async(backend, tensor, data, offset, size);
+        return;
+    }
+
+    ggml_backend_vk_buffer_context * buf_ctx = (ggml_backend_vk_buffer_context *)tensor_buf->context;
+    vk_context compute_ctx = ggml_vk_get_compute_ctx(ctx);
+    const auto src_offset = vk_tensor_offset(tensor) + tensor->view_offs + offset;
+
+    // pinned destination: the copy lands straight in `data`, the event still orders the consumer
+    if (ggml_vk_buffer_read_2d_async(compute_ctx, buf_ctx->dev_buffer, src_offset, data, size, size, size, 1)) {
+        return;
+    }
+
+    // pageable destination: stage it into a pooled host-visible buffer, copied on the event synchronize
+    vk_buffer slot = nullptr;
+    for (auto it = ctx->download_free.begin(); it != ctx->download_free.end(); ++it) {
+        if ((*it)->size >= size) {
+            slot = *it;
+            ctx->download_free.erase(it);
+            break;
+        }
+    }
+    if (slot == nullptr) {
+        static constexpr size_t max_slots = 16;
+        if (ctx->deferred_read_count >= max_slots) {
+            ggml_backend_vk_get_tensor_async(backend, tensor, data, offset, size);
+            return;
+        }
+        try {
+            slot = ggml_vk_create_buffer_check(ctx->device, size,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent | vk::MemoryPropertyFlagBits::eHostCached,
+                vk::MemoryPropertyFlagBits::eHostVisible | vk::MemoryPropertyFlagBits::eHostCoherent);
+        } catch (const vk::SystemError &) {
+            ggml_backend_vk_get_tensor_async(backend, tensor, data, offset, size);
+            return;
+        }
+        ctx->deferred_read_count++;
+    }
+
+    GGML_ASSERT(compute_ctx->s != nullptr);
+    ggml_vk_sync_buffers(nullptr, compute_ctx);
+    ggml_vk_buffer_copy_async(compute_ctx, slot, 0, buf_ctx->dev_buffer, src_offset, size);
+
+    vk_event * vkev = (vk_event *) event->context;
+    vkev->downloads.push_back({ slot, data, size });
+    vkev->download_owner = ctx;
 }
 
 static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_backend_t backend_dst, const ggml_tensor * src, ggml_tensor * dst) {
@@ -16647,6 +16714,7 @@ static ggml_backend_i ggml_backend_vk_interface = {
     /* .event_record            = */ ggml_backend_vk_event_record,
     /* .event_wait              = */ ggml_backend_vk_event_wait,
     /* .graph_optimize          = */ ggml_vk_graph_optimize,
+    /* .get_tensor_async_event  = */ ggml_backend_vk_get_tensor_async_event,
 };
 
 static ggml_guid_t ggml_backend_vk_guid() {
@@ -17586,6 +17654,15 @@ static void ggml_backend_vk_device_event_free(ggml_backend_dev_t dev, ggml_backe
 
     vk_event *vkev = (vk_event *)event->context;
 
+    // slots of un-flushed downloads go back to the pool; their data is dropped (nobody waits)
+    if (!vkev->downloads.empty() && vkev->download_owner != nullptr) {
+        for (auto & dl : vkev->downloads) {
+            vkev->download_owner->download_free.push_back(dl.slot);
+        }
+        vkev->downloads.clear();
+        vkev->download_owner = nullptr;
+    }
+
     device->device.destroySemaphore(vkev->tl_semaphore.s);
     for (auto& event : vkev->events_free) {
         device->device.destroyEvent(event);
@@ -17612,6 +17689,18 @@ static void ggml_backend_vk_device_event_synchronize(ggml_backend_dev_t dev, ggm
         uint64_t val = vkev->tl_semaphore.value;
         vk::SemaphoreWaitInfo swi{vk::SemaphoreWaitFlags{}, sem, val};
         VK_CHECK(device->device.waitSemaphores(swi, UINT64_MAX), "event_synchronize", device);
+
+        // deferred downloads signalled by this event are complete: copy them out and free the slots
+        if (!vkev->downloads.empty()) {
+            for (auto & dl : vkev->downloads) {
+                memcpy(dl.dst, dl.slot->ptr, dl.size);
+                if (vkev->download_owner != nullptr) {
+                    vkev->download_owner->download_free.push_back(dl.slot);
+                }
+            }
+            vkev->downloads.clear();
+            vkev->download_owner = nullptr;
+        }
 
         // Reset and move submitted events
         for (auto& event : vkev->events_submitted) {

@@ -486,6 +486,19 @@ void ggml_backend_tensor_get_async(ggml_backend_t backend, const struct ggml_ten
     }
 }
 
+void ggml_backend_tensor_get_async_event(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data,
+                                         size_t offset, size_t size, ggml_backend_event_t event) {
+    GGML_ASSERT(backend);
+    GGML_ASSERT(tensor);
+    GGML_ASSERT(offset + size <= ggml_nbytes(tensor) && "tensor read out of bounds");
+
+    if (backend->iface.get_tensor_async_event == NULL) {
+        ggml_backend_tensor_get_async(backend, tensor, data, offset, size);
+        return;
+    }
+    backend->iface.get_tensor_async_event(backend, tensor, data, offset, size, event);
+}
+
 void ggml_backend_tensor_set_2d_async(ggml_backend_t backend, struct ggml_tensor * tensor, const void * data, size_t offset, size_t size,
             size_t n_copies, size_t stride_tensor, size_t stride_data) {
     GGML_ASSERT(backend);
@@ -2377,7 +2390,10 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             return;
         }
 
-        ggml_backend_tensor_get_async(backend, input, input_cpy->data, 0, ggml_nbytes(input));
+        // the event is recorded right below: the backend can put the copy in that same submission
+        // and finish it when the next split synchronizes the event
+        ggml_backend_tensor_get_async_event(backend, input, input_cpy->data, 0, ggml_nbytes(input),
+                sched->prefetch_events[backend_id]);
         sched->prefetched[sched->n_prefetched++] = input;
     }
 

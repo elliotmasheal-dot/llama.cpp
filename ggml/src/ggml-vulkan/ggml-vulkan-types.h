@@ -1134,6 +1134,17 @@ struct vk_semaphore {
     uint64_t value;
 };
 
+struct ggml_backend_vk_context;
+
+// a device->host copy recorded into a host-visible staging slot on the producer's submission; the
+// host memcpy to `dst` runs when the signalling event is synchronized, and the slot is only
+// returned to the pool after that (see ggml_backend_vk_get_tensor_async_event)
+struct vk_pending_download {
+    vk_buffer slot;
+    void *    dst;
+    size_t    size;
+};
+
 struct vk_event {
     std::vector<vk::Event> events_free; // Events available for reuse
     std::vector<vk::Event> events_submitted; // Events that are fully submitted and can be reused on next synchronize
@@ -1143,6 +1154,10 @@ struct vk_event {
     vk_semaphore tl_semaphore;
     vk_command_buffer* cmd_buffer = nullptr;
     uint64_t cmd_buffer_use_counter = 0;
+
+    // deferred downloads signalled by this event, flushed by the host-side event synchronize
+    std::vector<vk_pending_download> downloads;
+    ggml_backend_vk_context * download_owner = nullptr;
 };
 
 struct vk_submission {
@@ -1355,6 +1370,11 @@ struct ggml_backend_vk_context {
     uint64_t upload_staging_value[upload_staging_slots] {};
     uint32_t upload_staging_idx {};
     size_t   upload_staging_size {};
+
+    // pool of host-visible staging buffers for deferred device->host readbacks: a buffer returns to
+    // the free list only when the event that signals its DMA has been synchronized on the host
+    std::vector<vk_buffer> download_free;
+    uint32_t deferred_read_count {};
 
     std::vector<vk_context_ref> tensor_ctxs;
 

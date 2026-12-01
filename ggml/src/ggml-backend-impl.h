@@ -162,6 +162,10 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) like get_tensor_async, but the copy is ordered by `event`: the data is valid
+        // after that event is synchronized on the host (one submission for the whole handoff)
+        void (*get_tensor_async_event)(ggml_backend_t backend, const struct ggml_tensor * tensor, void * data, size_t offset, size_t size, ggml_backend_event_t event);
     };
 
     struct ggml_backend {
