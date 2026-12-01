@@ -49,6 +49,18 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 ```
 **TG 36.0 / PP 654**（n=256，acceptance 218/218，mean 6.74；n=128 复测 35.4），PPL **6.7720（+0.23%，过 0.5% 门）**。机制：n_max 6 的 verify 批更大、compute buffer 更大，必须把一层专家退回 CPU（ncmoe 38→39）才不踩显存悬崖；CPU 专家链的增量（+1 层 ≈ +1.2 ms/轮）远小于 mean 3.94→6.74 的收益。n_max 5 + ncmoe 38 = 35.0–35.1（PP 527）；n_max 6 + ncmoe 40 = 34.8；n_max 7 = 24.3（塌陷）；n_max 6 + ncmoe 38 / ub 3072 / ub 4096 = device lost 或 32.8。**R10d 的“256K TG 上限 30.1”是 n_max 3 约束下的配置空间结论，不是物理上限**；TG 50（§7.0a）的结论不受影响。无 MTP 时 PP **710**（KV 自动 host-visible 2720 MiB，零显存）。`LLAMA_MOE_CPU_ROUTER=1` 在长 ctx 下 TG +13%。注意中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定；ub 4096 的 compute buffer 更大，需 -1~2 层）。
 
+**TG 优先（R16，握手修复后重新定标）** — R16 把 GPU split → CPU split 的交接从"整后端同步 + 独立 transfer submit/fence"降到"同一提交里异步拷出 + 等一个 event"（见 §3 R16），每轮固定开销下降后最优 draft 深度随之变化，**n_max 从 6 退回 3~5**：
+
+```
+# 256K ctx / 10k prompt（实测 TG 27.8–28.5，PP 650–657，mean 3.27）
+-ngl 99 -ncmoe 38 -dev Vulkan1 -t 8 -lm none -c 262144 -ctk q4_0 -ctv q4_0 \
+  --spec-type draft-mtp --spec-draft-n-max 3 -ub 2048 -b 2048    # + LLAMA_MOE_CPU_ROUTER=1
+# 短 ctx / 交互（实测 TG 40.9–41.8，mean 5.1）
+-ngl 99 -ncmoe 31 -dev Vulkan1 -t 8 -lm none -c 4096 -ctk q8_0 -ctv q8_0 \
+  --spec-type draft-mtp --spec-draft-n-max 5 -ub 512 -b 512      # + LLAMA_MOE_CPU_ROUTER=1
+```
+n_max 6+（R15 的口径）在修后仍会因 verify 行数（CPU 专家并集）增长而变慢：256K n_max 5/6 = 24.9/22.9，短 ctx n_max 6 = 25.3（verify compute buffer 变大还踩显存悬崖，需 ncmoe 33 才为 39.5）。**TG 数值随 acceptance/mean 波动极大（同一配置 3.27 vs 6.74 mean → 27.9 vs 36 t/s），报告必须带 mean len。**
+
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
 ```
@@ -108,6 +120,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | **R13 2026-11-30** | **最新构建的 cli/server 实工况复测 + R12 "启动/过渡"的修正** | 协议：Q4_K_XL、10k prompt、`-c 262144`、MTP3、`-ngl 99 -ncmoe 38 -ub 4096 -b 4096`、q8 KV、router。**cli PP 631 / server PP 633**（一致）；无 MTP 同配置 server **790.8**。逐项（cli 与 server 同）：target compute **12.21 s = 820 t/s**、draft 镜像 **1.02 s**、**MTP 回滚 context checkpoint 2.04 s**（2 × 62.8 MiB 状态快照：0.57 s + 1.47 s，`create_check` 日志实测）、首次 decode 0.15 s，合计 15.88 s。**R12 的"~2.6 s 启动/过渡"实际是 checkpoint 的 `synchronize()` 等待（0.57 + 1.93 s）+ 首次 decode**；状态拷贝本身只有 **20–27 ms**（`get_data` 实测），等待的是 **draft 镜像的 GPU 尾部**（draft ctx 的 4092-token 预填充）。`--ctx-checkpoints 0` ⇒ PP **686**，但 TG 25.4 → **16.8**（checkpoint 是 server MTP 部分回滚的必需项，不能关）。修复见 R14。**TG（256K/10k）**：q4 KV 留显存 + `-ncmoe 36` + `-ub 2048` = **30.0**（mean 3.97，acceptance 1.00）；每轮 **132 ms** = verify 图 107–113（copies/握手 43 + CPU 专家 52 + VK submit 8）+ draft 13.6 + 采样/accept ~10 + 镜像 0.7。同配置 `-ub 4096` 必现 `ErrorDeviceLost`。cli 同配置 25.5 只是 acceptance/mean 较低（0.725/3.17，每轮 124 ms），非实现差异 |
 | **R14 2026-11-30** | **PP 700+ 达成：draft 镜像走 GEMM 预填充；FA 解码 dequant 的实测证伪** | **PP**：draft 镜像的 1 层图被 `build_attn` 的 `n_seqs == 1` 条件挡在 GEMM 之外——镜像 ubatch 是"每 token 一个 sequence 槽、`n_seqs_unq == 1`"（n_seqs = n_tokens），于是这 4092-token 预填充走 310 GFLOPS 的 FA 路径，其 GPU 尾部正是 checkpoint 的 1.9 s 等待。放宽为 `n_seqs_unq == 1`（仍要求 pos 连续 + KV 紧凑前缀）后：checkpoint sync **1904 → 201 ms**，**server PP 633 → 767、cli 633 → 739**（均 ≥700），PPL **6.7566 逐位一致**，acceptance 不变（95/95，mean 3.97）。**TG**：在真实解码形状（4 token、16q/2kv、10k KV）上微基准 FA = q4_0 **536 µs** / q8_0 546 / f16 598 —— **dequant 不是瓶颈**，10 层 ≈ 6 ms/轮（R11 的 "737 µs × 4 步" 把一次 4-token verify 当成了 4 次调用，4× 高估）。n_max 4/5 现在在 256K 可运行（不再 device lost）但 TG **25.9/25.8**（轮时增长快于 mean）；强制 row_split 1/2、把边界激活放 host-visible（GPU 直写 sysmem 或 GPU blit 到 cached host-visible）均回归/中性（28.2 / 29.9），单 token 的 draft attention 改走 GEMM 也慢（27.6）——FA 在各解码形状上都是最优路径。TG 的下一步不是 FA shader 而是 draft 深度/放置（见 R15）。`test-backend-ops perf` 已加该解码形状用例 |
 | **R15 2026-12-01** | **TG 35+ 达成：用 draft 深度换 mean（n_max 6 + 少一层 GPU 专家）** | 256K/10k、q4_0 KV 留显存、ub 2048、router=1：**n_max 6 + ncmoe 39 → TG 36.0**（n=256，mean 6.74，acceptance 218/218；n=128 复测 35.4），PP 654，PPL **6.7720（+0.23%，过门）**。n_max 5 + ncmoe 38 = **35.0–35.1**（PP 527）；n_max 6 + ncmoe 40 = 34.8；n_max 7 = 24.3（compute buffer/显存塌陷）；n_max 6 + ncmoe 38、ub 3072/4096 = device lost 或 32.8。**机制**：n_max≥4 的 verify 批更大、compute buffer 更大，必须把一层专家退回 CPU（38→39）才不踩显存悬崖；CPU 专家链的增量（+1 层 ≈ +1.2 ms/轮）远小于 mean 3.94→6.74 的收益。→ R10d 的"256K TG 上限 30.1"是 n_max 3 约束下的配置空间结论，不是物理上限；[§7.0a 的 TG 50 结论不受影响] |
+| **R16 2026-12-01** | **每层 GPU→CPU 交接改为同一提交内异步（调度器 + Vulkan）** | 解码图里每条 host-expert MoE 层都是 GPU split → CPU split：CPU split 的输入拷贝此前做一次**整后端 synchronize** 再对 pageable host 目标（AMD dGPU 上全部如此，amdgpu 的 host 导入被禁用）走一次**独立 transfer 队列 submit+fence**。改为：GPU split 提交后，调度器把"下一 split 读取、本 split 刚写入"的张量用 `get_tensor_async` 记在同一提交里（旧 prefetch 只处理"更早 split 的结果"，这个交接从不命中），下一 split 只 `event_synchronize`；pageable host 源的上传改走既有 upload ring。**A/B 同会话交错 n=128**：256K/10k/n_max3/ncmoe38 **26.8/26.9 → 27.9/27.8（+4%）**；短 ctx/n_max5/ncmoe31 **40.3/40.8 → 41.1/40.7（中性，CPU 专家 matmul 主导）**。PP 650–657 不变，PPL **6.7566 逐位一致**，`test-backend-sched` **388/388**。**死路**：① 把 D3D→host 的 DMA 也延迟到 event 再 memcpy（省掉每层 fence）——n_lanes=16 的 DAG 用例 368/388 失败（环形 staging 槽复用早于消费），已移除；② `LLAMA_KV_RESERVE_CAP=4096/8192` 想腾 compute buffer 多放一层——运行时 10k 图超限反复重分配，**PP 塌到 108–264**；③ q4_0 KV 放 host 再补 2–3 层 GPU 专家：25.5–26.6 vs device KV 27.9（R10d 复现）；④ 目标侧 `-bs` backend sampling：41.8 vs 41.3（噪声内）。**剩余预算**（256K/n_max3/ncmoe38，~105–110 ms/轮）：CPU 专家 matmul ~44 ms（同形 microbench 1.18 ms/层，已贴 kernel/DRAM 速率）、GPU 注意力 ~20、握手/上传 ~18、draft ~12、采样/杂项 ~8——两端都在物理下限附近，50 仍不可达，剩余路径只有"同 draft 成本下提高 mean"的算法改动（树形 draft）|
 
 **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
@@ -189,6 +202,7 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | `GGML_VK_UPLOAD_TRACE` | 0 | 上传路径 wait/memcpy/submit 拆分与 GB/s |
 | `GGML_SCHED_TRACE` / `_L2` | 0 | 调度器 sync/copies/submit 汇总 / 每次拷贝明细 |
 | `GGML_SCHED_PRESYNC` | 1 | `0` = 关掉 R6 的 split 内合并预同步（回退逐拷贝同步） |
+| `GGML_SCHED_PREFETCH_TRACE` | 0 | R16 的层间异步交接：每 40 次打印 get/record 平均耗时 |
 | `GGML_VK_REC_TRACE` | 0 | Vulkan 每 op 的 host 侧录制耗时（R6 证实 decode 下录制仅 ~0.2 ms/图） |
 | `LLAMA_EXPERT_TRACE` | 0 | 专家上传调用、ids 回读、字节数 |
 | `GGML_CPU_PERF_LOGGER` / `GGML_CPU_MOE_TRACE` / `GGML_VK_PERF_LOGGER` | 0 | 每 op 耗时 |
@@ -235,7 +249,13 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
 
 ## 7. 下一步
 
-### 7.0a 若要达到 TG 50：运行时重设计（用户 2026-11-29 提议）
+### 7.0a 若要达到 TG 50：运行时重设计（用户 2026-11-29 提议；R16 更新剩余预算）
+
+R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256K/10k 现在约 **105–110 ms/轮**，其中 CPU 专家 matmul ~44、GPU 注意力 ~20、握手/上传 ~18、draft ~12、杂项 ~8。CPU 端（Q4_K/Q5_K MUL_MAT_ID 已贴 kernel 速率：同形 microbench 4 token = 1.18 ms/层，3 token 的 gate 张量 0.39 ms）与 GPU 端（FA 解码 0.74 ms/层 @10k）都在各自下限附近，**再往下只剩两类杠杆**：① 同 draft 成本下提高 mean——树形/多候选 draft（MTP 头每步可以批量验证 top-k 子节点，verify 端需要树形 mask），这是唯一能在不降质量的前提上把 mean 从 3.3 推到 4.5+ 的结构改动；② 换更快的 CPU 专家内核（需要 AVX-512/VNNI 之类本机没有的指令，或换平台）。
+
+<details><summary>R10a 时的原始分析（保留）</summary>
+
+
 
 本轮实测把目标写成了一条可执行的工程规格。10k prompt 下一个 verify 轮的**无开销下界**是逐层串行链（注意混合结构：40 层里只有 10 层是全注意力，`full_attention_interval=4`，其余 30 层是 gated delta net，每层 GPU 成本 ~0.15 ms）：
 `10×0.60 + 30×0.15 + 36×1.1 (CPU 专家 matmul) ≈ 6 + 4.5 + 40 = 50.5 ms`，
@@ -246,6 +266,10 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
 1. **双队列流水执行器**：scheduler 把每层拆成 GPU 任务（attention、GPU 常驻层 MoE）与 CPU 任务（host 层 MoE），由提交线程与 CPU worker 线程并行消费；层间依赖用设备时间线信号量（已有 `ggml_backend_event_*`）+ host 侧自旋标志，不再每次 `vkQueueSubmit` + fence。
 2. **激活双缓冲**：`attn_post_norm` / `ffn_moe_down` 的跨设备交接用 2 份缓冲，允许提交提前一层，CPU 不再阻塞在「等 GPU 本层」。
 3. **上限**：36 host 层下界 47.6 t/s，34 host 层（6 层 GPU 专家 = 2.9 GiB，q4 KV 时 256K 可容纳）约 50 t/s；30 host 层约 53 t/s。所以**重设计 + 更激进的放置**能把 256K/10K 推到 50 档，但没有任何余量——2 GiB 级别的额外开销（例如 16 ms/轮）就会把它打回 45。
+
+</details>
+
+注（R16）："34 host 层"这条假设在 8 GiB 上无法成立——R16 实测把 q4_0 KV 放 host 腾 1.5 GiB 后 ncmoe 34–36 仍只有 25.5–26.6（PCIe 读 KV 的代价 > 多出来的 GPU 层），`LLAMA_KV_RESERVE_CAP` 缩 compute buffer 会让 PP 塌掉，所以放置空间已经封死。
 
 ### 7.0b 分配器重打包：已修 3/4，剩最后一项（2026-11-30）
 
