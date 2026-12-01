@@ -337,12 +337,9 @@ void common_autotune_fit_target(common_params & params) {
         return;
     }
 
-    // only adjust the default margin, -fitt is the user's choice
-    const size_t default_margin = 1024 * 1024 * 1024;
-    for (size_t m : params.fit_params_target) {
-        if (m != default_margin) {
-            return;
-        }
+    // -fitt is the user's choice
+    if (params.fit_params_target_explicit) {
+        return;
     }
 
     // the fit's default margin is 1 GiB. that leaves 1-2 expert layers unused on an 8 GiB device:
@@ -355,9 +352,18 @@ void common_autotune_fit_target(common_params & params) {
     // driver's own reservation, which on WDDM is where the paging cliff is.
     // --auto-tune also disables the fit's partial boundary layers: a partial layer splits its MoE
     // across GPU and CPU and collapsed at long context (16K 24.4 vs 39.6 t/s, 256K 22.5 vs 36.4).
-    const size_t margin = 192 * MiB;
+    const size_t margin       = 192 * MiB;
+    const size_t base_margin  = 1024 * MiB;
     for (size_t i = 0; i < params.fit_params_target.size(); ++i) {
-        params.fit_params_target[i] = margin;
+        const size_t cur = params.fit_params_target[i];
+        if (cur < base_margin) {
+            // already replaced by a previous pass of this function (e.g. the server reloads the
+            // model after sleeping); keep the value, it includes whatever was added to it
+            continue;
+        }
+        // keep additions that other components made on top of the default (the server charges the
+        // mmproj against the same budget)
+        params.fit_params_target[i] = margin + (cur - base_margin);
     }
     LOG_INF("%s: --fit margin %zu MiB (whole layers, fills the device like the measured optimum)\n",
             __func__, margin / MiB);
