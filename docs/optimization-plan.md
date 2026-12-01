@@ -61,6 +61,8 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 ```
 n_max 6+（R15 的口径）在修后仍会因 verify 行数（CPU 专家并集）增长而变慢：256K n_max 5/6 = 24.9/22.9，短 ctx n_max 6 = 25.3（verify compute buffer 变大还踩显存悬崖，需 ncmoe 33 才为 39.5）。**TG 数值随 acceptance/mean 波动极大（同一配置 3.27 vs 6.74 mean → 27.9 vs 36 t/s），报告必须带 mean len。**
 
+**高 acceptance 内容下的实测上限（R16 收尾，n=256 持续）**：用可预测内容（"Continue the digit sequence exactly…"）把 acceptance 推到 0.82–0.96，短 ctx `-ncmoe 31 --spec-draft-n-max 7 -ub 128` → **TG 45.9**（mean 6.89），`n_max 6` → 45.2（mean 5.93），`n_max 8` → 39.3；256K/10k `n_max 6 -ncmoe 39` → **39.8**（mean 6.05）。n=128 的短窗口里 `n_max 6` 曾到 **51.8**（mean 6.68，前 ~112 token 模型仍在循环），但 n=256 时内容离开循环、acceptance 落到 0.73，回到 41。→ **TG 50 只在 n=128 的短暂窗口出现，不是可持续读数**；按 R15 的 n=256 口径，本机高 acceptance 内容的最好值 45.9（短）/ 39.8（256K）。要让 50 持续，需要在 mean ~6.9 时把一轮从 150 ms 压到 138 ms（8%），这 12 ms 全在剩余边界/尾部开销里，而执行器方向已被实测否决。
+
 **小显存（IQ4_XS 文件，17.0 GiB）**：
 
 ```
