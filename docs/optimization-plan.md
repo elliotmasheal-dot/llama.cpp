@@ -268,6 +268,7 @@ build/bin/llama-cli.exe -m <model> -ngl 99 -ncmoe 33 -dev Vulkan1 -t 8 -lm none 
 - 256K 的上限 42.8 **低于 50**，且这个下界假设所有边界开销（每层 submit/fence、CPU→GPU 上传、GPU tail）为零——WDDM 下每层至少一次提交+等待（~0.1–0.2 ms × 38）。所以 50 t/s 在该工况内容（greedy 实测 acceptance 0.76、mean 3.27，且文本是确定性的）下不可达；R15 的 36.0 来自 acceptance 218/218（mean 6.74）的内容，同一公式下 7 行的上限是 6.74/0.1265 = 53，仍然贴着上限。
 - 短 ctx 的上限 ~60，50 需要达到上限的 83%（即把剩余 ~30 ms 边界开销压到 ~13 ms）。可行但需要单次提交执行器；CPU matmul（DRAM 墙）与 GPU 注意力（R14 内核最优）不能再降。
 - 提高 mean（树形 draft）不会改变这个结论：verify 行数增加使 CPU matmul 项按行数增长，边际收益与边际成本在实测扫描（n_max 3/5/6/7/8）里已经打平（短 ctx 40.3–41.8 平台，256K 22.9–28.5 且随深度下降）。
+- **单次提交执行器的上限（短 ctx）**：实测一轮 124 ms = verify 提交侧 82–88（CPU 46–56 + GPU 注意力暴露 19 + copies 5 + 每 split 提交 6）+ GPU 尾部 10–13 + accept 3.5 + draft 20–21。执行器能消掉的只有"每层 submit/fence"（~9–11 ms，全部边界都优化到零的乐观值）与 draft 每步提交（~5 ms），再加 `-bs`（3.5）：**乐观下界 124−18 ≈ 106 ms → 47.9 t/s**。要到 50 还需再从不可压缩项（CPU DRAM 墙 51 + GPU 注意力 16 + LM head 2.5 + draft 12.5）里挤 5–6 ms，这几项都已各自贴住实测硬件上限。→ **短 ctx 同样达不到 50**；可达到的现实区间是 45–48。
 
 
 R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256K/10k 现在约 **105–110 ms/轮**，其中 CPU 专家 matmul ~44、GPU 注意力 ~20、握手/上传 ~18、draft ~12、杂项 ~8。CPU 端（Q4_K/Q5_K MUL_MAT_ID 已贴 kernel 速率：同形 microbench 4 token = 1.18 ms/层，3 token 的 gate 张量 0.39 ms）与 GPU 端（FA 解码 0.74 ms/层 @10k）都在各自下限附近，**再往下只剩两类杠杆**：① 同 draft 成本下提高 mean——树形/多候选 draft（MTP 头每步可以批量验证 top-k 子节点，verify 端需要树形 mask），这是唯一能在不降质量的前提上把 mean 从 3.3 推到 4.5+ 的结构改动；② 换更快的 CPU 专家内核（需要 AVX-512/VNNI 之类本机没有的指令，或换平台）。
