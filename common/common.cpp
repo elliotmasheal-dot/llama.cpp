@@ -1383,6 +1383,20 @@ common_init_result::common_init_result(common_params & params, bool model_only) 
         pimpl->samplers_seq_config[i] = { i, common_sampler_get(pimpl->samplers[i].get()) };
     }
 
+    // speculative decoding with greedy sampling: the verify acceptance compares the draft against the
+    // argmax of the same f32 logits, so the chain can run on the backend. this drops the full-vocab
+    // logits copy and the CPU sampler pass from every verify round (measured ~2-3% TG, identical
+    // accepted tokens; LLAMA_SPEC_NO_TARGET_BACKEND_SAMPLING=1 opts out). the server re-attaches or
+    // detaches the per-slot chain per request, so requests that need pre-sampling logits stay on CPU.
+    {
+        static const bool spec_bs_optout = getenv("LLAMA_SPEC_NO_TARGET_BACKEND_SAMPLING") != nullptr;
+        const bool has_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+                COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+        if (has_mtp && params.sampling.temp <= 0.0f && !spec_bs_optout) {
+            params.sampling.backend_sampling = true;
+        }
+    }
+
     if (params.sampling.backend_sampling) {
         cparams.samplers   = pimpl->samplers_seq_config.data();
         cparams.n_samplers = pimpl->samplers_seq_config.size();

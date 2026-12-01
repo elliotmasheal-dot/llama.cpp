@@ -49,7 +49,7 @@ TG(MTP) 短prompt **37.5–37.7 t/s**（真实prompt 28.4），pp2048 **655.8**�
 ```
 **TG 36.0 / PP 654**（n=256，acceptance 218/218，mean 6.74；n=128 复测 35.4），PPL **6.7720（+0.23%，过 0.5% 门）**。机制：n_max 6 的 verify 批更大、compute buffer 更大，必须把一层专家退回 CPU（ncmoe 38→39）才不踩显存悬崖；CPU 专家链的增量（+1 层 ≈ +1.2 ms/轮）远小于 mean 3.94→6.74 的收益。n_max 5 + ncmoe 38 = 35.0–35.1（PP 527）；n_max 6 + ncmoe 40 = 34.8；n_max 7 = 24.3（塌陷）；n_max 6 + ncmoe 38 / ub 3072 / ub 4096 = device lost 或 32.8。**R10d 的“256K TG 上限 30.1”是 n_max 3 约束下的配置空间结论，不是物理上限**；TG 50（§7.0a）的结论不受影响。无 MTP 时 PP **710**（KV 自动 host-visible 2720 MiB，零显存）。`LLAMA_MOE_CPU_ROUTER=1` 在长 ctx 下 TG +13%。注意中 ctx（16–64K）+ 多 GPU 层时要按新的悬崖位置重扫 `-ncmoe`（16K 下 33 已越界，36 稳定；ub 4096 的 compute buffer 更大，需 -1~2 层）。
 
-**TG 优先（R16，握手修复后重新定标）** — R16 把 GPU split → CPU split 的交接从"整后端同步 + 独立 transfer submit/fence"降到"同一提交里异步拷出 + 等一个 event"（见 §3 R16），每轮固定开销下降后最优 draft 深度随之变化，**n_max 从 6 退回 3~5**：
+**TG 优先（R16，握手修复后重新定标）** — R16 把 GPU split → CPU split 的交接从"整后端同步 + 独立 transfer submit/fence"降到"同一提交里异步拷出 + 等一个 event"（见 §3 R16），每轮固定开销下降后最优 draft 深度随之变化，**n_max 从 6 退回 3~5**。R16 还把"MTP + greedy"下的目标侧采样自动放到 backend（accepted 序列逐位一致，`LLAMA_SPEC_NO_TARGET_BACKEND_SAMPLING=1` 可回退）：去掉每轮 6 行全词表 logits 回拷与 CPU 采样，短 ctx **+3%**（40.8/41.2 → 42.2/42.4），256K **+2.5%**（28.1/28.3 → 28.9/28.9）。
 
 ```
 # 256K ctx / 10k prompt（实测 TG 27.8–28.5，PP 650–657，mean 3.27）
