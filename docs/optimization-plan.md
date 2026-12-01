@@ -298,7 +298,8 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 1. **行分块图**（`src/llama-graph.cpp`，只对 decode verify 图、n_tokens ≥ 4、env 门控）：每层把 attention 与 MoE 拆成 A=[0,K)、B=[K,n) 两个子图。q/mask/残差用 `ggml_view_*` 沿 token 轴切；FA 的 mask 用 `[n_kv, n_tokens]` 的行视图；KV 写入按行视图 SET_ROWS，B 的 FA 读 A 刚写的 K/V（同一队列内顺序保证）。依赖：`attn_B(i)` 依赖 `attn_A(i)`（A 的 K/V）与 `moe_B(i-1)`，**不依赖 `moe_A(i)`** —— 这就是可重叠边。
 2. **两线程调度器**（`ggml/src/ggml-backend.cpp::compute_splits`）：CPU split 投递到 worker 线程；主线程继续提交后续 GPU split，提交前只等待"其输入引用了该 CPU split 输出"的那些 worker（用 split 输入张量指针与在飞 CPU split 的输出集合求交）。WAR 复用仍由现有 galloc/事件规则约束；CPU split 的输出上传改用 R16 的 event-ordered 读回/上传路径。
 3. **验收门**：`test-backend-sched` 388/388；PPL 逐位 6.7566；`scripts/bench/bench_moe.py --strict`。
-4. **预期**（实测分项推算）：短 ctx 理想 ~60 t/s（CPU 专家 51×~1.10 分块税 + head 2.5 + draft 16 + 最小握手）；现实 45–50。**256K 理想 ~47.5，仍低于 50**，因为 CPU 专家集分块后 +17% 而可藏的 GPU 只有 22 ms。
+4. **分块税实测（R16, `bench_mmid`）**：batch 3 两次 = 0.549 ms vs batch 6 一次 = 0.541 ms，**+1.5%**（不是预估的 +10–17%，优惠券收集在 3+3 行时几乎不增加并集）。这使执行器的预期显著变好：短 ctx 的 CPU 专家 51 ms → 51.8，可藏的 GPU（注意力 19 + 尾部）若被完全隐藏，一轮 ≈ CPU 52 + head 2.5 + draft 16 + 最小握手 ≈ 75–80 ms → **~63–67 t/s**；被隐藏的 GPU 侧需确认每层分块后的 FA 开销（2×K/V 读，4k KV 下 ~0.65→1.3 ms/层）仍低于 CPU 的 1.65 ms/层 —— 成立但余量不大。**256K 仍受 CPU 专家 45×1.015 + 可藏 GPU 22 的限制，理想 ~47.5 < 50**。
+5. **实现状态**：未实施。阻塞点不是收益，而是图改造（40 层 × 2 chunk 的 attention/MoE/残差 + 30 层 gated delta net 的 in-place 递推状态按 chunk 串行 + KV/mask 视图）与两线程调度器，需要在独立轮次里带 388 用例与 PPL 逐位门完成。
 
 ### 7.0b 分配器重打包：已修 3/4，剩最后一项（2026-11-30）
 
