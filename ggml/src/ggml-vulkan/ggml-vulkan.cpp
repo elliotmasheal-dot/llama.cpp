@@ -14734,6 +14734,15 @@ static bool ggml_backend_vk_cpy_tensor_async(ggml_backend_t backend_src, ggml_ba
         size_t pinned_offset = 0;
         ggml_vk_host_get(ctx->device, src->data, pinned_buf, pinned_offset);
         if (pinned_buf == nullptr) {
+            // pageable host source: queue the upload through the staging ring so the scheduler is not
+            // blocked on a transfer submit + fence per handoff (decode activations are a few dozen KB)
+            if (ctx->device->async_use_transfer_queue) {
+                vk_context cpy_ctx = ggml_vk_get_transfer_ctx(ctx);
+                if (ggml_backend_vk_upload_staging_async(ctx, cpy_ctx, dst_buf,
+                        vk_tensor_offset(dst) + dst->view_offs, src->data, ggml_nbytes(src))) {
+                    return true;
+                }
+            }
             return false;
         }
 

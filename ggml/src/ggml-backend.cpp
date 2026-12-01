@@ -2305,8 +2305,15 @@ static void ggml_backend_sched_copy_input(ggml_backend_sched_t sched, struct ggm
 // the inputs of the next split that are computed on the backend of this split before it, and copied to host memory,
 // are copied before this split computes, so that the next split waits for these copies instead of this split
 // e.g. a CPU split runs while a GPU split computes, if it reads only the results of the earlier splits
-static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id) {
-    sched->n_prefetched = 0;
+//
+// `produced` selects the second half of the handoff: after this split's compute has been submitted, the inputs of the
+// next split that THIS split writes are copied out asynchronously on the same submission, and the next split waits on
+// the recorded event. without it a GPU split followed by a CPU split (every host-expert MoE layer in decode) pays a
+// full backend synchronize plus a separate transfer-queue submit + fence wait per layer.
+static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int split_id, bool produced) {
+    if (!produced) {
+        sched->n_prefetched = 0;
+    }
     if (split_id + 1 >= sched->n_splits) {
         return;
     }
@@ -2318,9 +2325,17 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
         return;
     }
 
+    static const bool trace_pf = getenv("GGML_SCHED_PREFETCH_TRACE") != nullptr;
+    const int64_t t_get0 = trace_pf ? ggml_time_us() : 0;
+
     for (int i = 0; i < next->n_inputs && sched->n_prefetched < GGML_SCHED_MAX_SPLIT_INPUTS; i++) {
         struct ggml_tensor * input = next->inputs[i];
         if ((input->flags & GGML_TENSOR_FLAG_INPUT) || tensor_backend_id(input) != backend_id) {
+            continue;
+        }
+        // the next split's copy loop only handles inputs that need a copy; a prefetch of
+        // anything else would never be consumed (and could hold a staging slot)
+        if (!sched->hv_tensor_requires_copy[hash_id(input)]) {
             continue;
         }
         struct ggml_tensor * input_cpy = tensor_copy(input, next->backend_id, sched->cur_copy);
@@ -2334,13 +2349,23 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
             continue;
         }
 
-        // not if this split computes or writes the input
+        // before the compute: only results of earlier splits (the copy callback of this split runs later and
+        // can write other tensors, e.g. the MoE cache). after the compute: only what this split just produced
         bool written = false;
         for (int j = 0; j < split->graph.n_nodes && !written; j++) {
             const struct ggml_tensor * node = split->graph.nodes[j];
             written = !ggml_is_view_op(node->op) && (node == base || node->view_src == base);
         }
-        if (written) {
+        if (written != produced) {
+            continue;
+        }
+
+        // already prefetched by the pre-compute pass for the same next split
+        bool seen = false;
+        for (int j = 0; j < sched->n_prefetched && !seen; j++) {
+            seen = sched->prefetched[j] == input;
+        }
+        if (seen) {
             continue;
         }
 
@@ -2359,7 +2384,19 @@ static void ggml_backend_sched_prefetch_inputs(ggml_backend_sched_t sched, int s
     if (sched->n_prefetched > 0) {
         sched->prefetch_split      = split_id + 1;
         sched->prefetch_backend_id = backend_id;
+        const int64_t t_mid = trace_pf ? ggml_time_us() : 0;
         ggml_backend_event_record(sched->prefetch_events[backend_id], backend);
+        if (trace_pf) {
+            static int64_t pf_get_us = 0, pf_rec_us = 0, pf_n = 0;
+            const int64_t t_end = ggml_time_us();
+            pf_get_us += t_mid - t_get0;
+            pf_rec_us += t_end - t_mid;
+            pf_n++;
+            if (pf_n % 40 == 0) {
+                fprintf(stderr, "[prefetch] %lld handoffs: get avg = %.3f ms, record avg = %.3f ms\n",
+                        (long long) pf_n, pf_get_us / 1000.0 / pf_n, pf_rec_us / 1000.0 / pf_n);
+            }
+        }
     }
 }
 
@@ -2478,7 +2515,7 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
         }
         // after the copies above, which may read host memory reused by the copies of the next split
         // before the weights, whose copy callback may queue large uploads
-        ggml_backend_sched_prefetch_inputs(sched, split_id);
+        ggml_backend_sched_prefetch_inputs(sched, split_id, false);
         for (int input_id = 0; input_id < split->n_inputs; input_id++) {
             struct ggml_tensor * input = split->inputs[input_id];
             if (ggml_backend_sched_is_host_weight(input) && sched->hv_tensor_requires_copy[hash_id(input)]) {
@@ -2506,6 +2543,11 @@ static enum ggml_status ggml_backend_sched_compute_splits(ggml_backend_sched_t s
             if (ec != GGML_STATUS_SUCCESS) {
                 return ec;
             }
+
+            // what the next split reads and this split just produced goes straight to its host-side copy on
+            // this submission; the next split then waits one event instead of synchronizing the backend and
+            // paying a separate transfer-queue submit + fence wait (one such handoff per host-expert MoE layer)
+            ggml_backend_sched_prefetch_inputs(sched, split_id, true);
         } else {
             // similar to ggml_backend_compare_graph_backend
             for (int j0 = 0; j0 < split->graph.n_nodes; j0++) {
