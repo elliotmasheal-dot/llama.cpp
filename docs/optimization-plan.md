@@ -291,6 +291,15 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 
 注（R16）："34 host 层"这条假设在 8 GiB 上无法成立——R16 实测把 q4_0 KV 放 host 腾 1.5 GiB 后 ncmoe 34–36 仍只有 25.5–26.6（PCIe 读 KV 的代价 > 多出来的 GPU 层），`LLAMA_KV_RESERVE_CAP` 缩 compute buffer 会让 PP 塌掉，所以放置空间已经封死。
 
+### 7.0a1 双队列流水执行器：实施规格（R16，未实施）
+
+唯一能把 GPU 注意力暴露（短 ctx 实测 19 ms/轮，256K 27 ms）藏起来的机制，但必须行分块（strict 链：attn_i → moe_i → attn_{i+1}），实现面如下：
+
+1. **行分块图**（`src/llama-graph.cpp`，只对 decode verify 图、n_tokens ≥ 4、env 门控）：每层把 attention 与 MoE 拆成 A=[0,K)、B=[K,n) 两个子图。q/mask/残差用 `ggml_view_*` 沿 token 轴切；FA 的 mask 用 `[n_kv, n_tokens]` 的行视图；KV 写入按行视图 SET_ROWS，B 的 FA 读 A 刚写的 K/V（同一队列内顺序保证）。依赖：`attn_B(i)` 依赖 `attn_A(i)`（A 的 K/V）与 `moe_B(i-1)`，**不依赖 `moe_A(i)`** —— 这就是可重叠边。
+2. **两线程调度器**（`ggml/src/ggml-backend.cpp::compute_splits`）：CPU split 投递到 worker 线程；主线程继续提交后续 GPU split，提交前只等待"其输入引用了该 CPU split 输出"的那些 worker（用 split 输入张量指针与在飞 CPU split 的输出集合求交）。WAR 复用仍由现有 galloc/事件规则约束；CPU split 的输出上传改用 R16 的 event-ordered 读回/上传路径。
+3. **验收门**：`test-backend-sched` 388/388；PPL 逐位 6.7566；`scripts/bench/bench_moe.py --strict`。
+4. **预期**（实测分项推算）：短 ctx 理想 ~60 t/s（CPU 专家 51×~1.10 分块税 + head 2.5 + draft 16 + 最小握手）；现实 45–50。**256K 理想 ~47.5，仍低于 50**，因为 CPU 专家集分块后 +17% 而可藏的 GPU 只有 22 ms。
+
 ### 7.0b 分配器重打包：已修 3/4，剩最后一项（2026-11-30）
 
 - 已实现：① gallocr 按 graph shape（node 数）记住每个 node 槽位的最大尺寸（grow-only 地板）；② 调度器按"预留时的 backend 分配"判断是否重预留，而不是与上一个图比较（prompt/token 图交替曾被误判为变化并摧毁最坏情况预留）；③ K/V 缓存总是经过一个 view（此前 reserve-only 的截断 view 让 reserve 图每层多 2 个节点）；④ draft 镜像改为异步提交 + GPU 侧等待（draft 的 `llama_process` **360 → 35–40 ms/ubatch**，`LLAMA_SPEC_ASYNC_MIRROR=1`）。
