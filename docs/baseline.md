@@ -1,5 +1,9 @@
 # Baseline performance: Qwen3.6 35B A3B
 
+> The configuration for a given model/device/context is derived automatically by `--auto-tune`
+> (on by default) since the auto-tune work: see [auto-tune.md](auto-tune.md). The numbers below
+> are the measured baselines the tuner's rules are calibrated against.
+
 Reference numbers for later optimization work. Measured on the `fast-vulkan`
 trim (CPU + Vulkan only), build `b12627-225a5345b`, 2026-11-22.
 

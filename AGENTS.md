@@ -9,9 +9,10 @@ This file provides guidance to AI Agent when working with code in this repositor
 
 VulkanLlama is a fork of [llama.cpp](https://github.com/ggml-org/llama.cpp), trimmed to a focused goal: a universal MoE inference runtime for small-VRAM devices, optimized algorithmically (expert placement/caching, CPU/GPU split, quantized KV, speculative decoding) instead of by adding hardware. Non-goals (removed on purpose): dense/non-MoE architectures, and every GPU backend except Vulkan (no CUDA/HIP/Metal/SYCL). The only backends are **CPU** (always built) and **Vulkan** (`-DGGML_VULKAN=ON`).
 
-Two documents record the performance work and are essential context before touching runtime code:
+Three documents record the performance work and are essential context before touching runtime code:
 - `docs/baseline.md` — measured baseline (Qwen3.6 35B A3B on the reference machine), benchmark methodology, and the perplexity quality gate.
 - `docs/optimization-plan.md` — the implemented/rejected/rejected-with-reasons optimization list (written in Chinese). Read §6 "已知反模式" (anti-patterns) before proposing config or optimization changes: e.g. `-cmoe` + `-ncmoe` together, `--moe-cache-mib` with MTP, `-t 16`, mmap-loaded experts are all measured to be harmful.
+- `docs/auto-tune.md` — the default `--auto-tune` profile: which parameter is derived from which model/hardware/context fact, the rules, and their measured validation. Change a rule there only with a benchmark behind it (project principle), and keep `--auto-tune off` comparable to upstream `--fit`.
 
 Core project principles (from `docs/GOAL.md`): small VRAM first; algorithmic optimization over hardware upgrades; simplicity over feature breadth; **measure** — no performance claim without a benchmark behind it.
 
@@ -55,7 +56,7 @@ Standard llama.cpp layout, with the fork's work concentrated in the MoE/runtime 
 
 - `ggml/` — tensor library. `ggml/src/ggml-cpu/` (CPU backend; `repack.cpp/h` holds the repack framework with fork-added `block_iq4_xsx16`), `ggml/src/ggml-vulkan/` (Vulkan shaders + host). `ggml/src/ggml-backend.cpp` implements the backend scheduler whose copy/split decisions dominate small-VRAM performance.
 - `src/` — model runtime (`llama-model.cpp`, `llama-graph.cpp`, `llama-context.cpp`, `llama-model-loader.cpp`, …). Fork-specific: `llama-moe-cache.cpp/h` (device-side expert cache), `sched_copy_experts` in `llama-context.cpp` (expert upload path), MoE tensor overrides and 3D-view reshapes in `llama-graph.cpp`, buffer-placement overrides in `llama-model-loader.cpp`.
-- `common/` — CLI params (`common.cpp/h`, `arg.cpp`). Fork params: `-cmoe`/`--cpu-moe` (all experts on CPU), `-ncmoe`/`--n-cpu-moe N` (all but N layers' experts on CPU — the dominant performance knob), `--moe-cache-mib`, `--moe-cache-cpu-share`, `--spec-type draft-mtp` (MTP head from the model file, no draft model). `common_params_speculative::disables_moe_cache()` auto-disables the MoE cache when MTP is active.
+- `common/` — CLI params (`common.cpp/h`, `arg.cpp`). Fork params: `-cmoe`/`--cpu-moe` (all experts on CPU), `-ncmoe`/`--n-cpu-moe N` (all but N layers' experts on CPU — the dominant performance knob), `--moe-cache-mib`, `--moe-cache-cpu-share`, `--spec-type draft-mtp` (MTP head from the model file, no draft model), `--auto-tune`/`-at` (default on; see `common/autotune.cpp`), `--spec-draft-head-quant` (draft-only head copy). `common_params_speculative::disables_moe_cache()` auto-disables the MoE cache when MTP is active.
 - `tools/` — user-facing binaries: `cli/`, `server/`, `bench/`, `perplexity/`, `mtmd/` (vision via mmproj), plus fork tools like `bw/` (standalone Vulkan copy-bandwidth probe, independent of ggml).
 - `scripts/bench/` — the benchmark harness and frozen quality corpus.
 

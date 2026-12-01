@@ -1,5 +1,6 @@
 #include "arg.h"
 
+#include "autotune.h"
 #include "build-info.h"
 #include "chat.h"
 #include "common.h"
@@ -982,6 +983,9 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if (!params.default_template_kwargs.count("preserve_reasoning")) {
         params.default_template_kwargs["preserve_reasoning"] = "true";
     }
+
+    // derive the performance parameters from the model, the hardware and the context
+    common_autotune_apply(params, ctx_arg.ex);
 
     return true;
 }
@@ -2883,6 +2887,23 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_FIT"));
     add_opt(common_arg(
+        { "-at", "--auto-tune" }, "[on|off]",
+        string_format("derive the performance parameters from the model, the hardware and the context "
+            "automatically: KV cache types, MTP speculative decoding, batch sizes, pinned loading, the "
+            "expert placement budget and the CPU router of the host-expert layers ('on' or 'off', default: '%s')",
+            params.auto_tune ? "on" : "off"),
+        [](common_params & params, const std::string & value) {
+            if (is_truthy(value)) {
+                params.auto_tune = true;
+            } else if (is_falsey(value)) {
+                params.auto_tune = false;
+            } else {
+                throw std::runtime_error(
+                    string_format("error: unknown value for --auto-tune: '%s'\n", value.c_str()));
+            }
+        }
+    ).set_env("LLAMA_ARG_AUTO_TUNE"));
+    add_opt(common_arg(
         { "-fitp", "--fit-print" }, "[on|off]",
         string_format("print the estimated required memory ('on' or 'off', default: '%s')", params.fit_params_print ? "on" : "off"),
         [](common_params & params, const std::string & value) {
@@ -4225,6 +4246,28 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.draft.n_max = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
+    add_opt(common_arg(
+        {"--spec-draft-head-quant"}, "TYPE",
+        "MTP only: build a draft-only copy of the output head at this quantization (e.g. q4_0). the target "
+        "verifies every token with its exact head, so the output is unchanged; costs device memory "
+        "(default: none, or a q4_0 copy chosen by --auto-tune)",
+        [](common_params & params, const std::string & value) {
+            if (value == "none" || value == "0") {
+                params.speculative.draft.head_quant = GGML_TYPE_COUNT;
+                return;
+            }
+            static const ggml_type types[] = {
+                GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+            };
+            for (ggml_type t : types) {
+                if (value == ggml_type_name(t)) {
+                    params.speculative.draft.head_quant = t;
+                    return;
+                }
+            }
+            throw std::invalid_argument(string_format("unknown quantization type '%s'", value.c_str()));
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
         {"--spec-draft-n-min"}, "N",
         string_format("minimum number of draft tokens to use for speculative decoding (default: %d)", params.speculative.draft.n_min),

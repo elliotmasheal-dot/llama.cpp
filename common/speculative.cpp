@@ -3292,7 +3292,11 @@ struct common_speculative_init_result::impl {
 // the draft head can run at a lower precision than the target head without touching quality:
 // the target verifies every accepted token with its exact head. opt in with the type (e.g. q4_0);
 // the head costs device memory that the decode buffers need, so it is not on by default.
-static ggml_type common_speculative_draft_head_type() {
+static ggml_type common_speculative_draft_head_type(const common_params & params) {
+    // an explicit request (--spec-draft-head-quant or the auto-tuner) wins over the environment
+    if (params.speculative.draft.head_quant != GGML_TYPE_COUNT) {
+        return params.speculative.draft.head_quant;
+    }
     const char * env = getenv("LLAMA_SPEC_DRAFT_HEAD_QUANT");
     if (env == nullptr) {
         return GGML_TYPE_COUNT;
@@ -3328,7 +3332,7 @@ common_speculative_init_result::common_speculative_init_result(
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
         // a lower-precision head for the draft proposals, see llama_context_params::mtp_draft_head_type
-        cparams.mtp_draft_head_type = common_speculative_draft_head_type();
+        cparams.mtp_draft_head_type = common_speculative_draft_head_type(params);
     }
 
     // the draft context holds as many tokens per sequence as the target context

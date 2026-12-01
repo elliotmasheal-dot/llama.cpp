@@ -69,22 +69,21 @@ options.
 ./build/bin/llama-cli -m /path/to/moe-model.gguf -p "Hello"
 ```
 
-Add `-ngl 99` to offload as many layers as fit in device memory:
+The model and the context are the only required numbers: `--auto-tune` (on by
+default) derives the KV cache types, MTP speculative decoding and draft depth,
+the draft head precision, the batch sizes, pinned loading and the expert
+placement from the model file, the hardware and `-c`. See
+[docs/auto-tune.md](docs/auto-tune.md).
 
 ```bash
-./build/bin/llama-cli -m /path/to/moe-model.gguf -ngl 99 -p "Hello"
+./build/bin/llama-cli    -m /path/to/moe-model.gguf -c 4096 -p "Hello"
+./build/bin/llama-server -m /path/to/moe-model.gguf -c 262144 --host 127.0.0.1 --port 8080
 ```
 
-`llama-server` exposes an OpenAI-compatible HTTP API:
-
-```bash
-./build/bin/llama-server -m /path/to/moe-model.gguf --host 127.0.0.1 --port 8080
-```
-
-On small-VRAM devices, keep the experts in host memory with `-cmoe` and cache
-the hot experts on the device with `--moe-cache-mib`; see
-[docs/moe-cache.md](docs/moe-cache.md). A large context can be kept affordable
-with a quantized KV cache (`-ctk` and `-ctv`).
+Every derived parameter can be set explicitly; explicit flags win, and
+`--auto-tune off` restores the manual behavior. On small-VRAM devices the
+experts stay in host memory automatically; the hot experts can additionally be
+cached on the device with `--moe-cache-mib` (see [docs/moe-cache.md](docs/moe-cache.md)).
 
 MoE models with vision support load their projector with `--mmproj`:
 
@@ -101,9 +100,9 @@ file; see [docs/models.md](docs/models.md).
 
 Decoding acceleration is part of the runtime, not an optional extra:
 
-- MTP: models that carry MTP / nextn layers use `--spec-type draft-mtp`. The
-  server builds a small MTP context from the target model, so no separate draft
-  file is needed.
+- MTP: models that carry MTP / nextn layers use `--spec-type draft-mtp`, which
+  `--auto-tune` enables for them. The server builds a small MTP context from the
+  target model, so no separate draft file is needed.
 - Greedy n-gram acceleration: `llama-lookup` and `llama-lookahead` accelerate
   repetitive greedy output with token-level lookups, and the `ngram-*` spec
   types are available in `llama-server`.

@@ -6,6 +6,8 @@
 
 ## 1. 最佳配置
 
+> **自动模式（2026-12-01 起默认开启）**：`--auto-tune` 按模型/硬件/上下文自动推导下列参数（KV 量化、MTP 深度、draft head 副本、batch、pin、放置预算、CPU router）。只给 `-m` 和 `-c` 即可；显式参数优先，`--auto-tune off` 回到旧行为。规则与实测见 [auto-tune.md](auto-tune.md)。下列手调配置仍是校准基准。
+
 **TG 优先（R6，UD-Q4_K_XL 文件，21.3 GiB）**：
 
 ```

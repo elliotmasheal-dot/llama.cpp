@@ -1,0 +1,421 @@
+#include "autotune.h"
+
+#include "common.h"
+#include "fit.h"
+#include "gguf.h"
+#include "log.h"
+
+#include <algorithm>
+#include <cinttypes>
+#include <cstdio>
+#include <cstring>
+#include <deque>
+#include <limits>
+
+static const size_t MiB = 1024 * 1024;
+
+//
+// model facts from the GGUF metadata and tensor table
+//
+
+static bool autotune_gguf_type_u32(const struct gguf_context * ctx, const std::string & key, uint32_t & out) {
+    const int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0) {
+        return false;
+    }
+    switch (gguf_get_kv_type(ctx, id)) {
+        case GGUF_TYPE_UINT8:  out = gguf_get_val_u8 (ctx, id); return true;
+        case GGUF_TYPE_INT8:   out = (uint32_t) gguf_get_val_i8 (ctx, id); return true;
+        case GGUF_TYPE_UINT16: out = gguf_get_val_u16(ctx, id); return true;
+        case GGUF_TYPE_INT16:  out = (uint32_t) gguf_get_val_i16(ctx, id); return true;
+        case GGUF_TYPE_UINT32: out = gguf_get_val_u32(ctx, id); return true;
+        case GGUF_TYPE_INT32:  out = (uint32_t) gguf_get_val_i32(ctx, id); return true;
+        case GGUF_TYPE_UINT64: out = (uint32_t) gguf_get_val_u64(ctx, id); return true;
+        case GGUF_TYPE_INT64:  out = (uint32_t) gguf_get_val_i64(ctx, id); return true;
+        default: return false;
+    }
+}
+
+bool common_autotune_read_model_info(const std::vector<std::string> & paths, common_autotune_model_info & info) {
+    info = common_autotune_model_info();
+
+    for (const std::string & path : paths) {
+        struct gguf_init_params params = {
+            /*.no_alloc =*/ true,
+            /*.ctx      =*/ nullptr,
+        };
+        struct gguf_context * gguf_ctx = gguf_init_from_file(path.c_str(), params);
+        if (gguf_ctx == nullptr) {
+            continue;
+        }
+
+        const int64_t n_tensors = gguf_get_n_tensors(gguf_ctx);
+
+        if (info.arch.empty()) {
+            const int64_t arch_id = gguf_find_key(gguf_ctx, "general.architecture");
+            if (arch_id < 0 || gguf_get_kv_type(gguf_ctx, arch_id) != GGUF_TYPE_STRING) {
+                gguf_free(gguf_ctx);
+                continue;
+            }
+            info.arch = gguf_get_val_str(gguf_ctx, arch_id);
+
+            const std::string & a = info.arch;
+            uint32_t v = 0;
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".block_count", v)) {
+                info.n_block = (int32_t) v;
+            }
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".expert_count", v)) {
+                info.n_expert = (int32_t) v;
+            }
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".nextn_predict_layers", v)) {
+                info.n_nextn = (int32_t) v;
+            }
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".context_length", v)) {
+                info.n_ctx_train = v;
+            }
+        }
+
+        for (int64_t i = 0; i < n_tensors; ++i) {
+            const char * name = gguf_get_tensor_name(gguf_ctx, i);
+            const size_t size = gguf_get_tensor_size(gguf_ctx, i);
+            info.file_bytes += size;
+
+            const std::string sname = name;
+            if (sname.find("blk.") != 0) {
+                if (sname == "output.weight") {
+                    info.output_type  = gguf_get_tensor_type(gguf_ctx, i);
+                    const int64_t * ne = gguf_get_tensor_ne(gguf_ctx, i);
+                    info.output_elems = (uint64_t) ne[0] * (uint64_t) ne[1];
+                }
+                continue;
+            }
+
+            if (sname.find("_exps") != std::string::npos) {
+                info.expert_bytes += size;
+                continue;
+            }
+
+            // the per-token KV size is the output size of the K/V projections of every attention
+            // block: this is layout independent, blocks without attention (SSM/delta-net) have none
+            static const char * const kv_names[] = {
+                ".attn_k.weight", ".attn_v.weight",
+            };
+            for (const char * suffix : kv_names) {
+                const size_t pos = sname.find(suffix);
+                if (pos != std::string::npos && pos + strlen(suffix) == sname.size()) {
+                    const int64_t * ne = gguf_get_tensor_ne(gguf_ctx, i);
+                    info.kv_tok_elems += (uint64_t) ne[1];
+                }
+            }
+        }
+
+        gguf_free(gguf_ctx);
+    }
+
+    if (info.arch.empty() || info.n_block <= 0) {
+        return false;
+    }
+
+    info.dense_bytes = info.file_bytes > info.expert_bytes ? info.file_bytes - info.expert_bytes : 0;
+    info.ok = info.file_bytes > 0;
+    return info.ok;
+}
+
+uint64_t common_autotune_draft_head_bytes(const common_autotune_model_info & info, ggml_type type) {
+    if (info.output_elems == 0 || type == GGML_TYPE_COUNT) {
+        return 0;
+    }
+    const int64_t blck = ggml_blck_size(type);
+    if (blck <= 0 || (int64_t) info.output_elems % blck != 0) {
+        return 0;
+    }
+    return info.output_elems / (uint64_t) blck * ggml_type_size(type);
+}
+
+//
+// helpers
+//
+
+static bool autotune_spec_is_default(const common_params & params) {
+    return params.speculative.types == std::vector<enum common_speculative_type>{COMMON_SPECULATIVE_TYPE_NONE};
+}
+
+static bool autotune_has_placement_overrides(const common_params & params) {
+    for (const auto & o : params.tensor_buft_overrides) {
+        if (o.pattern != nullptr) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// the best device the model will use (the loader prefers discrete GPUs and drops the iGPU when
+// a discrete GPU exists, see llama_prepare_model_devices)
+static ggml_backend_dev_t autotune_best_device(size_t * total, size_t * free) {
+    ggml_backend_dev_t best = nullptr;
+    int best_type = 3;
+    size_t best_total = 0;
+    for (size_t i = 0; i < ggml_backend_dev_count(); ++i) {
+        ggml_backend_dev_t dev = ggml_backend_dev_get(i);
+        const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+        if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+            continue;
+        }
+        const int rank = type == GGML_BACKEND_DEVICE_TYPE_GPU ? 0 : 1;
+        size_t dfree = 0;
+        size_t dtotal = 0;
+        ggml_backend_dev_memory(dev, &dfree, &dtotal);
+        if (dtotal == 0) {
+            continue;
+        }
+        if (best == nullptr || rank < best_type || (rank == best_type && dtotal > best_total)) {
+            best = dev;
+            best_type = rank;
+            best_total = dtotal;
+            if (total) { *total = dtotal; }
+            if (free)  { *free  = dfree; }
+        }
+    }
+    return best;
+}
+
+// KV bytes for the whole context at the given type. the type sizes are expressed per element.
+static uint64_t autotune_kv_bytes(const common_autotune_model_info & info, ggml_type type, uint32_t n_ctx) {
+    if (info.kv_tok_elems == 0 || n_ctx == 0) {
+        return 0;
+    }
+    const int64_t blck = ggml_blck_size(type);
+    const int64_t size = ggml_type_size(type);
+    if (blck <= 0) {
+        return 0;
+    }
+    return (uint64_t) info.kv_tok_elems * size / (uint64_t) blck * n_ctx;
+}
+
+//
+// phase 1: policy that must be known before the model/context are created
+//
+
+void common_autotune_apply(common_params & params, llama_example ex) {
+    if (!params.auto_tune) {
+        return;
+    }
+    if (params.model.path.empty()) {
+        return;
+    }
+    if (autotune_has_placement_overrides(params)) {
+        LOG_INF("%s: auto-tune: placement set explicitly, leaving the configuration alone\n", __func__);
+        return;
+    }
+
+    common_autotune_model_info info;
+    if (!common_autotune_read_model_info(params.model.get_paths(), info)) {
+        LOG_WRN("%s: auto-tune: could not read the model metadata\n", __func__);
+        return;
+    }
+
+    size_t dev_total = 0;
+    size_t dev_free  = 0;
+    ggml_backend_dev_t dev = autotune_best_device(&dev_total, &dev_free);
+
+    const bool ctx_set = params.n_ctx > 0;
+    const uint32_t n_ctx = ctx_set ? (uint32_t) params.n_ctx : info.n_ctx_train;
+    // n_ctx is per sequence; without a unified cache the KV cache holds one sequence per slot
+    const uint32_t n_streams = params.kv_unified ? 1 : (uint32_t) std::max(1, params.n_parallel);
+
+    LOG_INF("%s: model %s, %d blocks (%d experts, %d NextN), native ctx %u\n",
+            __func__, info.arch.c_str(), info.n_block, info.n_expert, info.n_nextn, info.n_ctx_train);
+    if (dev) {
+        LOG_INF("%s: device %s, %zu MiB total, %zu MiB free\n",
+                __func__, ggml_backend_dev_name(dev), dev_total / MiB, dev_free / MiB);
+    }
+
+    // --- KV cache type -----------------------------------------------------
+    // q8_0 is the quality-neutral default (the perplexity difference to f16 is ~0.01%), but a
+    // cache that exceeds a quarter of the device memory is moved to host-visible memory by the
+    // runtime and a host cache costs decode bandwidth (measured ~8 ms/round at 256K). compress
+    // it further (q5_1, then q4_0) only when that would happen: 256K on an 8 GiB device gets
+    // q4_0 (1.5 GiB), the same context on a 24 GiB device keeps q8_0 (2.7 GiB).
+    if (params.cache_type_k == GGML_TYPE_F16 && params.cache_type_v == GGML_TYPE_F16) {
+        ggml_type type = GGML_TYPE_Q8_0;
+        if (ctx_set && info.kv_tok_elems > 0 && dev_total > 0) {
+            const uint64_t budget = dev_total / 4;
+            const ggml_type candidates[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0 };
+            for (ggml_type cand : candidates) {
+                type = cand;
+                if (autotune_kv_bytes(info, cand, n_ctx) * n_streams <= budget) {
+                    break;
+                }
+            }
+        }
+        params.cache_type_k = type;
+        params.cache_type_v = type;
+        LOG_INF("%s: KV cache %s (%.0f MiB at ctx %u x %u seqs)\n", __func__, ggml_type_name(type),
+                autotune_kv_bytes(info, type, n_ctx) * n_streams / (double) MiB, n_ctx, n_streams);
+    }
+
+    // --- MTP speculative decoding -----------------------------------------
+    const bool spec_supported = ex == LLAMA_EXAMPLE_CLI || ex == LLAMA_EXAMPLE_SERVER ||
+                                ex == LLAMA_EXAMPLE_COMPLETION || ex == LLAMA_EXAMPLE_SPECULATIVE;
+    if (spec_supported && autotune_spec_is_default(params) && info.has_mtp()) {
+        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+        // the draft depth trades verify-batch size for accepted tokens. at short context the
+        // verify batch is cheap and a deeper draft pays off; at long context the batch grows the
+        // CPU expert union, and 3 is the measured optimum (docs/optimization-plan.md R9/R15/R17)
+        params.speculative.draft.n_max = (n_ctx <= 8192) ? 5 : 3;
+        LOG_INF("%s: MTP speculative decoding, draft depth %d\n", __func__, params.speculative.draft.n_max);
+
+        // a draft-only q4_0 copy of the output head: the target still verifies every token with
+        // its exact head, so the output is unchanged and the draft step gets ~1.9x cheaper.
+        // reserve its memory in phase 2; the runtime refuses the copy if the placement is tight.
+        const char * env_head = getenv("LLAMA_SPEC_DRAFT_HEAD_QUANT");
+        const ggml_type out = info.output_type;
+        const bool out_ok = out == GGML_TYPE_Q8_0 || out == GGML_TYPE_Q6_K || out == GGML_TYPE_Q5_K ||
+                            out == GGML_TYPE_Q4_K || out == GGML_TYPE_Q5_0 || out == GGML_TYPE_Q5_1 ||
+                            out == GGML_TYPE_Q4_0 || out == GGML_TYPE_F16  || out == GGML_TYPE_BF16;
+        if (env_head == nullptr && out_ok && params.speculative.draft.head_quant == GGML_TYPE_COUNT) {
+            params.speculative.draft.head_quant = GGML_TYPE_Q4_0;
+            LOG_INF("%s: draft head q4_0 copy (%.0f MiB) for MTP\n", __func__,
+                    common_autotune_draft_head_bytes(info, GGML_TYPE_Q4_0) / (double) MiB);
+        }
+    }
+
+    // --- prompt batch sizes ------------------------------------------------
+    // short contexts: the smaller batch keeps the verify compute buffer small (measured +3-5%)
+    // long contexts: large ubatches amortize the expert uploads over the prompt (~2x PP)
+    if (params.n_ubatch == 512 && params.n_batch == 2048) {
+        if (ctx_set && params.n_ctx <= 8192) {
+            params.n_ubatch = 512;
+            params.n_batch  = 512;
+        } else {
+            params.n_ubatch = 2048;
+            params.n_batch  = 2048;
+        }
+        LOG_INF("%s: batch/ubatch %d/%d\n", __func__, params.n_batch, params.n_ubatch);
+    }
+
+    // --- load mode ---------------------------------------------------------
+    // host experts must be resident: mmap'd expert pages are not pinned and cost ~2x on upload
+    // and ~1.5x on decode (docs/baseline.md, benchmark 2). only pin when the host has the room.
+    if (params.load_mode == LLAMA_LOAD_MODE_AUTO && dev_total > 0 && info.file_bytes > dev_total) {
+        size_t host_free  = 0;
+        size_t host_total = 0;
+        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu != nullptr) {
+            ggml_backend_dev_memory(cpu, &host_free, &host_total);
+            (void) host_free;
+        }
+        if (host_total == 0 || host_total >= info.file_bytes + info.file_bytes / 4 + 2 * 1024 * MiB) {
+            params.load_mode = LLAMA_LOAD_MODE_NONE;
+            LOG_INF("%s: expert weights stay in host memory, loading without mmap\n", __func__);
+        } else {
+            LOG_WRN("%s: not enough host memory to pin %" PRIu64 " MiB of weights, keeping mmap\n",
+                    __func__, info.file_bytes / MiB);
+        }
+    }
+
+    // --- CPU router for the host-expert layers ------------------------------
+    // at long context the per-layer GPU->CPU handoff dominates; moving the router with the experts
+    // removes one sync point per layer (measured +13% TG at 10k, neutral at short context).
+    const char * env_router = getenv("LLAMA_MOE_CPU_ROUTER");
+    const bool router_allowed = env_router == nullptr || strcmp(env_router, "0") != 0;
+    if (info.n_expert > 0 && ctx_set && params.n_ctx > 8192 && router_allowed) {
+        params.auto_tune_router = true;
+        LOG_INF("%s: host-expert routers on the CPU\n", __func__);
+    }
+}
+
+//
+// phase 2: the --fit budget
+//
+
+void common_autotune_fit_target(common_params & params) {
+    if (!params.auto_tune || !params.fit_params) {
+        return;
+    }
+    if (params.model.path.empty() || autotune_has_placement_overrides(params)) {
+        return;
+    }
+
+    // only adjust the default margin, -fitt is the user's choice
+    const size_t default_margin = 1024 * 1024 * 1024;
+    for (size_t m : params.fit_params_target) {
+        if (m != default_margin) {
+            return;
+        }
+    }
+
+    // the fit's default margin is 1 GiB. that leaves 1-2 expert layers unused on an 8 GiB device:
+    // the measured optimum fills the device until the transient buffers of prompt processing no
+    // longer fit, and the runtime's own guard for the draft head copy (total - used >=
+    // max(compute, 768 MiB) + copy) still stops a configuration that would spill.
+    // the margin is a placement granularity knob: an expert layer is ~470 MiB, so going from 1 GiB
+    // to 192 MiB gives the fit room for the next whole layer at 4K/256K (measured: 4096 TG 39.2 ->
+    // 43.3, 262144 TG 34.9 -> 36.4). margins below ~128 MiB start to place layers into the
+    // driver's own reservation, which on WDDM is where the paging cliff is.
+    // --auto-tune also disables the fit's partial boundary layers: a partial layer splits its MoE
+    // across GPU and CPU and collapsed at long context (16K 24.4 vs 39.6 t/s, 256K 22.5 vs 36.4).
+    const size_t margin = 192 * MiB;
+    for (size_t i = 0; i < params.fit_params_target.size(); ++i) {
+        params.fit_params_target[i] = margin;
+    }
+    LOG_INF("%s: --fit margin %zu MiB (whole layers, fills the device like the measured optimum)\n",
+            __func__, margin / MiB);
+}
+
+//
+// phase 3: routers of the host-expert layers
+//
+
+void common_autotune_fit_post(common_params & params) {
+    if (!params.auto_tune || !params.auto_tune_router) {
+        return;
+    }
+
+    auto & overrides = params.tensor_buft_overrides;
+    if (overrides.empty()) {
+        return;
+    }
+
+    // the fit wrote the expert overrides of the partial (host-expert) layers into the front of the
+    // padded array. layers that are not partial at all already live entirely on the CPU, router
+    // included. add a router override for every layer whose experts overflowed.
+    std::vector<int> host_layers;
+    size_t n_used = 0;
+    for (; n_used < overrides.size(); ++n_used) {
+        const auto & o = overrides[n_used];
+        if (o.pattern == nullptr) {
+            break;
+        }
+        if (o.buft != ggml_backend_cpu_buffer_type()) {
+            continue;
+        }
+        int layer = -1;
+        if (sscanf(o.pattern, "blk\\.%d\\.", &layer) == 1 && layer >= 0) {
+            if (std::find(host_layers.begin(), host_layers.end(), layer) == host_layers.end()) {
+                host_layers.push_back(layer);
+            }
+        }
+    }
+    if (host_layers.empty()) {
+        return;
+    }
+    if (n_used + host_layers.size() + 1 >= overrides.size()) {
+        LOG_WRN("%s: not enough room for the router overrides\n", __func__);
+        return;
+    }
+
+    // keep the pattern strings alive for the lifetime of the process
+    static std::deque<std::string> patterns;
+    size_t i = n_used;
+    for (int layer : host_layers) {
+        patterns.push_back(llm_ffn_block_regex(layer, LLM_FFN_ROUTER_REGEX));
+        overrides[i].pattern = patterns.back().c_str();
+        overrides[i].buft    = ggml_backend_cpu_buffer_type();
+        ++i;
+    }
+    overrides[i].pattern = nullptr;
+    overrides[i].buft    = nullptr;
+
+    LOG_INF("%s: %zu host-expert layers run their router on the CPU\n", __func__, host_layers.size());
+}

@@ -364,6 +364,8 @@ struct common_params_speculative_draft {
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 
+    ggml_type head_quant = GGML_TYPE_COUNT; // draft-only low-precision copy of the output head (MTP)
+
     common_cpu_params cpuparams;
     common_cpu_params cpuparams_batch;
 
@@ -507,6 +509,8 @@ struct common_params {
     std::vector<ggml_backend_dev_t> devices; // devices to use for offloading
 
     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
+    bool    auto_tune          = true;  // derive the performance parameters (KV, MTP, batches, placement) automatically
+    bool    auto_tune_router   = false; // internal: put the routers of the host-expert layers on the CPU after --fit
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
