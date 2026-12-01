@@ -4983,6 +4983,10 @@ llama_context_params llama_context_default_params() {
 
 // build the draft-only head copy for an MTP context when the device holding the target head has room
 static void llama_context_init_mtp_draft_head(llama_context * ctx, llama_context * ctx_other, llama_model * model, ggml_type type) {
+    if (model->output_dft != nullptr) {
+        // already built for this model (one copy serves every MTP context)
+        return;
+    }
     if (model->output == nullptr || model->output->buffer == nullptr) {
         return;
     }
