@@ -44,6 +44,7 @@ python scripts/bench/bench_moe.py --update-baseline         # accept new numbers
 
 Useful flags for measurement and debugging (all env-gated, zero overhead when unset):
 - `LLAMA_MOE_CPU_REPACK=1` / `LLAMA_MOE_CPU_PLAIN=1` / `LLAMA_MOE_CPU_ROUTER=1` — experimental CPU expert paths (measured neutral/negative; see plan §2/§4)
+- `LLAMA_SPEC_DRAFT_HEAD_QUANT=q4_0` — MTP drafts with a quantized copy of the LM head (output is unchanged; the target verifies every token). Costs ~273 MiB of device memory, so drop `-ncmoe` by 1-2 layers; the free-space check refuses tight configs (plan §7.0c)
 - `LLAMA_EXPERT_TRACE=1` — expert upload/copy stats in `sched_copy_experts`
 - `GGML_SCHED_TRACE=1` (+`L2`) — per-graph scheduler sync/copy/submit timings, per-copy tensor detail
 - `GGML_CPU_PERF_LOGGER=1`, `GGML_CPU_MOE_TRACE=1`, `GGML_VK_PERF_LOGGER=1` — per-op CPU/Vulkan timings

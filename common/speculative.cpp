@@ -2344,7 +2344,15 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 llama_set_nextn_layer_offset(ctx_dft, i);
             }
 
+            static const bool spec_trace = getenv("LLAMA_SPEC_TRACE") != nullptr;
+            const int64_t t_step = spec_trace ? ggml_time_us() : 0;
+            const int32_t n_tok_step = batch.size();
+
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+            if (spec_trace) {
+                fprintf(stderr, "[spec-trace] draft step %d: %.2f ms (n_tokens = %d)\n",
+                        i, (ggml_time_us() - t_step) / 1000.0, (int) n_tok_step);
+            }
             if (ret != 0) {
                 SPC_ERR("llama_process[%d] returned %d\n", i, ret);
                 break;
@@ -3281,6 +3289,29 @@ struct common_speculative_init_result::impl {
     llama_context_ptr context;
 };
 
+// the draft head can run at a lower precision than the target head without touching quality:
+// the target verifies every accepted token with its exact head. opt in with the type (e.g. q4_0);
+// the head costs device memory that the decode buffers need, so it is not on by default.
+static ggml_type common_speculative_draft_head_type() {
+    const char * env = getenv("LLAMA_SPEC_DRAFT_HEAD_QUANT");
+    if (env == nullptr) {
+        return GGML_TYPE_COUNT;
+    }
+    if (strcmp(env, "none") == 0 || strcmp(env, "0") == 0) {
+        return GGML_TYPE_COUNT;
+    }
+    static const ggml_type types[] = {
+        GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q8_0, GGML_TYPE_IQ4_NL,
+    };
+    for (ggml_type t : types) {
+        if (strcmp(env, ggml_type_name(t)) == 0) {
+            return t;
+        }
+    }
+    SPC_WRN("unknown LLAMA_SPEC_DRAFT_HEAD_QUANT '%s', using q4_0\n", env);
+    return GGML_TYPE_Q4_0;
+}
+
 common_speculative_init_result::common_speculative_init_result(
     common_params & params,
       llama_model * model_tgt,
@@ -3296,6 +3327,8 @@ common_speculative_init_result::common_speculative_init_result(
 
     if (spec_mtp) {
         cparams.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+        // a lower-precision head for the draft proposals, see llama_context_params::mtp_draft_head_type
+        cparams.mtp_draft_head_type = common_speculative_draft_head_type();
     }
 
     // the draft context holds as many tokens per sequence as the target context

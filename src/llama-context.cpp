@@ -212,6 +212,7 @@ llama_context::llama_context(
     cparams.ctx_type          = params.ctx_type;
     cparams.rope_scaling_type = params.rope_scaling_type;
     cparams.pooling_type      = params.pooling_type;
+    cparams.mtp_draft_head_type = params.mtp_draft_head_type;
 
     cparams.n_ctx            = params.n_ctx           == 0    ? hparams.n_ctx_train           : params.n_ctx;
     cparams.rope_freq_base   = params.rope_freq_base  == 0.0f ? hparams.rope_freq_base_train  : params.rope_freq_base;
@@ -4974,9 +4975,72 @@ llama_context_params llama_context_default_params() {
         /*.sampler                     =*/ nullptr,
         /*.n_sampler                   =*/ 0,
         /*.ctx_other                   =*/ nullptr,
+        /*.mtp_draft_head_type         =*/ GGML_TYPE_COUNT,
     };
 
     return result;
+}
+
+// build the draft-only head copy for an MTP context when the device holding the target head has room
+static void llama_context_init_mtp_draft_head(llama_context * ctx, llama_context * ctx_other, llama_model * model, ggml_type type) {
+    if (model->output == nullptr || model->output->buffer == nullptr) {
+        return;
+    }
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(model->output->buffer);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return;
+    }
+
+    const size_t need = (size_t) ggml_row_size(type, model->output->ne[0]) * model->output->ne[1];
+
+    // the driver-reported free memory is not reliable under WDDM (it can read 0 while the device
+    // still has room), so derive the free space from the device total and our own accounting
+    size_t free_drv = 0;
+    size_t total    = 0;
+    ggml_backend_dev_memory(dev, &free_drv, &total);
+
+    size_t used          = 0;
+    size_t compute_other = 0;
+    bool model_counted = false;
+    for (const llama_context * c : { ctx, ctx_other }) {
+        if (c == nullptr) {
+            continue;
+        }
+        for (const auto & [cur_buft, mb] : c->memory_breakdown()) {
+            if (ggml_backend_buft_is_host(cur_buft) || ggml_backend_buft_get_device(cur_buft) != dev) {
+                continue;
+            }
+            used += mb.context + mb.compute;
+            if (c != ctx) {
+                compute_other += mb.compute;
+            }
+            if (!model_counted) {
+                used += mb.model;
+            }
+        }
+        model_counted = true;
+    }
+
+    // keep a reserve for the transient buffers of prompt processing and the driver: a copy that
+    // fits at rest can still push the KV cache / expert copies out of device memory during prefill,
+    // which costs far more than the draft head saves (measured at 256K ctx with the tightest placement)
+    const size_t reserve = std::max<size_t>(compute_other, 768ull * 1024 * 1024);
+
+    const size_t free_est = total > 0 ? (total > used ? total - used : 0) : free_drv;
+    if (free_est < need + reserve) {
+        LLAMA_LOG_INFO("%s: not enough free %s memory for the MTP draft head (%zu MiB needed, %zu MiB estimated free, %zu MiB reserved), keeping the target head\n",
+                __func__, ggml_backend_dev_name(dev), need / 1024 / 1024, free_est / 1024 / 1024, reserve / 1024 / 1024);
+        return;
+    }
+
+    LLAMA_LOG_INFO("%s: MTP draft head fits on %s (need %zu MiB, free %zu MiB, reserve %zu MiB, total %zu, used %zu)\n",
+            __func__, ggml_backend_dev_name(dev), need / 1024 / 1024, free_est / 1024 / 1024,
+            reserve / 1024 / 1024, total / 1024 / 1024, used / 1024 / 1024);
+
+    if (!model->load_draft_head(type)) {
+        LLAMA_LOG_INFO("%s: MTP draft head copy not created, drafting with the target head\n", __func__);
+    }
 }
 
 llama_context * llama_init_from_model(
@@ -5115,6 +5179,10 @@ llama_context * llama_init_from_model(
             LLAMA_LOG_INFO("%s: custom YaRN scaling detected, re-adjusting n_ctx_train(%u)...\n", __func__, model->hparams.n_ctx_train);
             model->hparams.n_ctx_train = cparams.n_ctx_orig_yarn / cparams.rope_freq_scale;
             LLAMA_LOG_INFO("%s: n_ctx_train adjusted to %u\n", __func__, model->hparams.n_ctx_train);
+        }
+
+        if (params.ctx_type == LLAMA_CONTEXT_TYPE_MTP && params.mtp_draft_head_type != GGML_TYPE_COUNT) {
+            llama_context_init_mtp_draft_head(ctx, params.ctx_other, model, params.mtp_draft_head_type);
         }
 
         return ctx;

@@ -436,6 +436,13 @@ extern "C" {
         // a source/target/parent context
         // can be utilized in various ways, for example by sharing results or llama_memory between 2 contexts
         struct llama_context * ctx_other;
+
+        // LLAMA_CONTEXT_TYPE_MTP only: type of a draft-only copy of the output head. The draft only
+        // proposes tokens and the target verifies every accepted token with the exact head, so the
+        // generated output does not change - a smaller type only makes drafting cheaper.
+        // The copy costs device memory (blocked by the free-space check), so the default is
+        // GGML_TYPE_COUNT: keep the target head.
+        enum ggml_type mtp_draft_head_type;
     };
 
     struct llama_model_tensor_override {

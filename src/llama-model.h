@@ -850,6 +850,7 @@ struct llama_model {
     struct ggml_tensor * output_norm_b   = nullptr;
     struct ggml_tensor * output          = nullptr;
     struct ggml_tensor * output_b        = nullptr;
+    struct ggml_tensor * output_dft      = nullptr; // lower-precision copy of output for MTP drafting, see llama_set_draft_head_quant()
     struct ggml_tensor * output_norm_enc = nullptr;
 
 
@@ -1062,6 +1063,9 @@ struct llama_model {
     ggml_backend_buffer_type_t select_buft(int il) const;
 
     bool has_tensor_overrides() const;
+
+    // build output_dft, the lower-precision draft head, see llama_set_draft_head_quant()
+    bool load_draft_head(ggml_type type);
 
     const struct ggml_tensor * get_tensor(const char * name) const;
 

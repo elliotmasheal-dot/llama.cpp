@@ -65,6 +65,9 @@ struct llama_cparams {
     enum llama_rope_scaling_type rope_scaling_type;
     enum llama_pooling_type pooling_type;
 
+    // MTP only: type of the draft-only output head copy, see llama_context_params::mtp_draft_head_type
+    ggml_type mtp_draft_head_type;
+
     ggml_backend_sched_eval_callback cb_eval;
     void * cb_eval_user_data;
 

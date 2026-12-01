@@ -2064,6 +2064,100 @@ bool llama_model_base::load_tensors(llama_model_loader & ml) {
     return true;
 }
 
+// build the lower-precision draft head, see llama_context_params::mtp_draft_head_type
+// the copy only feeds the MTP draft context: every accepted token is verified against the exact
+// target head, so the quantized copy cannot change the generated text (only the acceptance rate)
+bool llama_model::load_draft_head(ggml_type type) {
+    if (output == nullptr) {
+        return false;
+    }
+    if (output_dft != nullptr) {
+        return true;
+    }
+    if (hparams.n_layer_nextn <= 0) {
+        return false;
+    }
+    if (type == GGML_TYPE_COUNT || type == GGML_TYPE_F16 || type == output->type) {
+        return false;
+    }
+    // a trained nextn head, when present, is the draft head - the copy would never be read
+    for (const auto & layer : layers) {
+        if (layer.nextn.shared_head_head != nullptr) {
+            return false;
+        }
+    }
+    if (output->buffer == nullptr || output->ne[0] % ggml_blck_size(type) != 0) {
+        return false;
+    }
+
+    const auto * traits = ggml_get_type_traits(output->type);
+    const auto * traits_dst = ggml_get_type_traits(type);
+    if (traits == nullptr || traits->to_float == nullptr || traits_dst == nullptr) {
+        return false;
+    }
+
+    ggml_backend_buffer_type_t buft = ggml_backend_buffer_get_type(output->buffer);
+    ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+    if (dev == nullptr || ggml_backend_dev_type(dev) == GGML_BACKEND_DEVICE_TYPE_CPU) {
+        return false;
+    }
+
+    const int64_t n_embd = output->ne[0];
+    const int64_t n_rows = output->ne[1];
+    const size_t nbytes = ggml_row_size(type, n_embd) * n_rows;
+
+    ggml_init_params ip = {
+        /*.mem_size   =*/ ggml_tensor_overhead(),
+        /*.mem_buffer =*/ nullptr,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(ip) };
+    if (!ctx) {
+        return false;
+    }
+
+    ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type, n_embd, n_rows);
+    ggml_set_name(t, "output_dft.weight");
+
+    ggml_backend_buffer_ptr buf { ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), buft) };
+    if (!buf) {
+        LLAMA_LOG_WARN("%s: unable to allocate the draft head buffer on %s\n", __func__, ggml_backend_dev_name(dev));
+        return false;
+    }
+    ggml_backend_buffer_set_usage(buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+
+    // requantize in row chunks: q8_0 -> f32 -> q4_0, so the host staging stays small
+    const int64_t src_row = ggml_row_size(output->type, n_embd);
+    const int64_t dst_row = ggml_row_size(type, n_embd);
+    const int64_t chunk_rows = std::max<int64_t>(1, std::min<int64_t>(n_rows, 8192));
+
+    std::vector<uint8_t> src((size_t) (src_row * n_rows));
+    std::vector<float>   f32((size_t) (n_embd * chunk_rows));
+    std::vector<uint8_t> dst((size_t) (dst_row * chunk_rows));
+
+    const int64_t t0 = ggml_time_us();
+    ggml_backend_tensor_get(output, src.data(), 0, src.size());
+    for (int64_t r0 = 0; r0 < n_rows; r0 += chunk_rows) {
+        const int64_t rows = std::min(chunk_rows, n_rows - r0);
+        traits->to_float(src.data() + r0 * src_row, f32.data(), rows * n_embd);
+        const size_t written = ggml_quantize_chunk(type, f32.data(), dst.data(), 0, rows, n_embd, nullptr);
+        GGML_ASSERT(written == (size_t) (rows * dst_row));
+        ggml_backend_tensor_set(t, dst.data(), (size_t) (r0 * dst_row), written);
+    }
+
+    LLAMA_LOG_INFO("%s: draft head %s -> %s on %s: %.1f MiB, %.0f ms\n",
+            __func__, ggml_type_name(output->type), ggml_type_name(type), ggml_backend_dev_name(dev),
+            nbytes / 1024.0 / 1024.0, (ggml_time_us() - t0) / 1000.0);
+
+    std::vector<ggml_backend_buffer_ptr> buffers;
+    buffers.emplace_back(std::move(buf));
+    pimpl->ctxs_bufs.emplace_back(std::move(ctx), std::move(buffers));
+
+    output_dft = t;
+
+    return true;
+}
+
 // read and check the prism.hadamard metadata, and record the folded weights (load_tensors_hadamard makes the tensors)
 void llama_model_base::load_hparams_hadamard(llama_model_loader & ml) {
     uint32_t hadamard_version = 0;
