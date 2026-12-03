@@ -9,10 +9,14 @@
 //   - pinned (non-mmap) loading when the experts stay in host memory
 //   - how far the layer placement may fill the device (the --fit budget)
 //   - CPU routing of the host-expert MoE layers at long context
+//   - one server slot on host-expert models (the default four compete for device memory)
+//   - whether a multimodal projector runs on the CPU or the GPU
+//   - the runtime ubatch when vision shares a multi-slot server with the placed layers
 //
 // the measured relationships behind these rules are in docs/auto-tune.md.
 
 #include "ggml.h"
+#include "llama.h"
 
 #include <cstdint>
 #include <string>
@@ -59,6 +63,11 @@ void common_autotune_fit_target(common_params & params);
 
 // phase 3: after --fit placed the layers, move the routers of the host-expert layers to the CPU.
 void common_autotune_fit_post(common_params & params);
+
+// phase 4: after --fit, adjust the runtime context parameters that do not change the placement.
+// the fit measures with the larger batch; the context may then be created with a smaller ubatch
+// when vision needs the transient compute buffers to fit beside the placed layers.
+void common_autotune_fit_post_ctx(common_params & params, llama_context_params & cparams);
 
 // bytes of a draft-only low-precision copy of the output head, 0 if it may not be used
 uint64_t common_autotune_draft_head_bytes(const common_autotune_model_info & info, ggml_type type);

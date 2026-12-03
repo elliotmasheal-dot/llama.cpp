@@ -70,6 +70,31 @@ The baseline is recorded with 12 chunks. The gate only compares runs that use
 the same `--ppl-chunks`, so `--quick` (4 chunks) skips the baseline comparison
 but still checks the cache variant against the current split run.
 
+## Real-content decode benchmark
+
+`real_task_bench.py` drives `llama-server` through `/completion` and reports the
+per-request `timings.predicted_per_second` and the server's speculative statistics
+(`draft acceptance`, `mean len`). Only the server prints acceptance, so this is
+the tool to check `--spec-type draft-mtp` on content that is not the repetitive
+speed prompt.
+
+```sh
+# download once (git-ignored corpus dir), then:
+python scripts/bench/real_task_bench.py --spec auto --n-predict 256
+python scripts/bench/real_task_bench.py --ctx 32768 --prompt-chars 32000 --n-predict 192
+python scripts/bench/real_task_bench.py --spec none          # plain-decode baseline
+python scripts/bench/real_task_bench.py --temps 0,0.7        # one load, greedy vs sampling
+python scripts/bench/real_task_bench.py --spec draft-mtp --n-max 5 \
+    --synth-rates 0.8,0.35,0.12,0.04,0.01                    # controlled draft-depth test
+```
+
+Prompts are slices of Shakespeare, CPython, Rust, the llama.cpp README, a Chinese
+technical weekly and the committed enwik8 prose. A run waits 30 s after the
+server exits by default: WDDM releases device memory lazily, and a server started
+too soon sees less free VRAM and the fit places fewer layers (the script prints
+the fit's free-memory reading; runs should agree on it). Results land in
+`build/real-task-results/<timestamp>/`.
+
 ## Corpus
 
 `ppl-corpus.txt` is a frozen 39.7 KiB slice of English prose:

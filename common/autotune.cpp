@@ -149,6 +149,11 @@ static bool autotune_has_placement_overrides(const common_params & params) {
     return false;
 }
 
+// a multimodal projector is configured; the caller resolves -hf before this runs
+static bool autotune_has_vision(const common_params & params) {
+    return !params.no_mmproj && (!params.mmproj.path.empty() || !params.mmproj.url.empty());
+}
+
 // the best device the model will use (the loader prefers discrete GPUs and drops the iGPU when
 // a discrete GPU exists, see llama_prepare_model_devices)
 static ggml_backend_dev_t autotune_best_device(size_t * total, size_t * free) {
@@ -230,6 +235,20 @@ void common_autotune_apply(common_params & params, llama_example ex) {
                 __func__, ggml_backend_dev_name(dev), dev_total / MiB, dev_free / MiB);
     }
 
+    const bool host_experts = dev_total > 0 && info.file_bytes > dev_total;
+    params.auto_tune_host_experts = host_experts;
+
+    // --- server slots ------------------------------------------------------
+    // with host experts the per-slot contexts compete for the device compute buffers. on the
+    // reference 8 GiB device at 256K the default 4 unified slots cost ~25% TG and ~25% PP
+    // (36.4 TG / 650 PP with one slot vs 27.6 / 493 with four), and the first image request
+    // slows every later text request on the other slots by ~30%. one slot is the single-user
+    // optimum; -np restores the concurrency explicitly.
+    if (ex == LLAMA_EXAMPLE_SERVER && params.n_parallel == -1 && host_experts) {
+        params.n_parallel = 1;
+        LOG_INF("%s: one server slot (n_parallel auto, host-expert model)\n", __func__);
+    }
+
     // --- KV cache type -----------------------------------------------------
     // q8_0 is the quality-neutral default (the perplexity difference to f16 is ~0.01%), but a
     // cache that exceeds a quarter of the device memory is moved to host-visible memory by the
@@ -254,6 +273,28 @@ void common_autotune_apply(common_params & params, llama_example ex) {
                 autotune_kv_bytes(info, type, n_ctx) * n_streams / (double) MiB, n_ctx, n_streams);
     }
 
+    // --- multimodal projector placement ------------------------------------
+    // an offloaded projector is charged against the device budget (see the server's
+    // fit_extra_mem), so it displaces expert layers. measured on the reference 8 GiB device
+    // with a Q8_0 projector and one slot:
+    //   4K/32K:  GPU projector costs <=8% TG and makes images ~1.5x faster (88 vs 56 t/s)
+    //   128K/256K: GPU projector costs 31-34% TG (25.3 vs 36.2, 23.5 vs 34.9) for 1.3-1.4x
+    //             image speed, so the CPU keeps the text-optimal placement.
+    // the KV cache is a good proxy for how much of the device is left for the projector;
+    // above ~5% of the device the expert layers win. explicit flags always win.
+    if (autotune_has_vision(params) && !params.mmproj_offload_explicit && host_experts) {
+        const uint64_t kv_bytes = autotune_kv_bytes(info, params.cache_type_k, n_ctx) * n_streams;
+        if (kv_bytes > 0 && kv_bytes * 20 > dev_total) {
+            params.mmproj_use_gpu = false;
+            params.mmproj_device  = nullptr;
+            LOG_INF("%s: vision projector on the CPU (KV %.0f MiB is >5%% of the device; "
+                    "on the GPU it costs expert layers)\n", __func__, kv_bytes / (double) MiB);
+        } else {
+            LOG_INF("%s: vision projector on the GPU (KV %.0f MiB is <=5%% of the device)\n",
+                    __func__, kv_bytes / (double) MiB);
+        }
+    }
+
     // --- MTP speculative decoding -----------------------------------------
     const bool spec_supported = ex == LLAMA_EXAMPLE_CLI || ex == LLAMA_EXAMPLE_SERVER ||
                                 ex == LLAMA_EXAMPLE_COMPLETION || ex == LLAMA_EXAMPLE_SPECULATIVE;
@@ -267,7 +308,6 @@ void common_autotune_apply(common_params & params, llama_example ex) {
 
         // a draft-only q4_0 copy of the output head: the target still verifies every token with
         // its exact head, so the output is unchanged and the draft step gets ~1.9x cheaper.
-        // reserve its memory in phase 2; the runtime refuses the copy if the placement is tight.
         const char * env_head = getenv("LLAMA_SPEC_DRAFT_HEAD_QUANT");
         const ggml_type out = info.output_type;
         const bool out_ok = out == GGML_TYPE_Q8_0 || out == GGML_TYPE_Q6_K || out == GGML_TYPE_Q5_K ||
@@ -277,6 +317,24 @@ void common_autotune_apply(common_params & params, llama_example ex) {
             params.speculative.draft.head_quant = GGML_TYPE_Q4_0;
             LOG_INF("%s: draft head q4_0 copy (%.0f MiB) for MTP\n", __func__,
                     common_autotune_draft_head_bytes(info, GGML_TYPE_Q4_0) / (double) MiB);
+        }
+    }
+
+    // the copy is allocated next to the draft context, after the fit has already filled the
+    // device down to its margin. without reserving it, the fit leaves no room and the extra
+    // allocation pushes the device into WDDM paging: measured at 4K, the same placement with
+    // the unreserved copy loses ~20-25% TG (147 -> 182 ms/round) on every content. reserve it
+    // like the projector, so the fit places one (partial) layer less instead. this also covers
+    // an explicit --spec-draft-head-quant, and the automatic q4_0 selection above.
+    const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    if (info.has_mtp() && spec_mtp && params.speculative.draft.head_quant != GGML_TYPE_COUNT && dev != nullptr) {
+        const uint64_t bytes = common_autotune_draft_head_bytes(info, params.speculative.draft.head_quant);
+        if (bytes > 0) {
+            params.auto_tune_draft_head_bytes = bytes;
+            params.auto_tune_draft_head_dev   = dev;
+            LOG_INF("%s: reserving %.0f MiB for the draft head copy in the fit\n", __func__,
+                    bytes / (double) MiB);
         }
     }
 
@@ -291,13 +349,14 @@ void common_autotune_apply(common_params & params, llama_example ex) {
             params.n_ubatch = 2048;
             params.n_batch  = 2048;
         }
+        params.auto_tune_batch = true;
         LOG_INF("%s: batch/ubatch %d/%d\n", __func__, params.n_batch, params.n_ubatch);
     }
 
     // --- load mode ---------------------------------------------------------
     // host experts must be resident: mmap'd expert pages are not pinned and cost ~2x on upload
     // and ~1.5x on decode (docs/baseline.md, benchmark 2). only pin when the host has the room.
-    if (params.load_mode == LLAMA_LOAD_MODE_AUTO && dev_total > 0 && info.file_bytes > dev_total) {
+    if (params.load_mode == LLAMA_LOAD_MODE_AUTO && host_experts) {
         size_t host_free  = 0;
         size_t host_total = 0;
         ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
@@ -361,8 +420,9 @@ void common_autotune_fit_target(common_params & params) {
             // model after sleeping); keep the value, it includes whatever was added to it
             continue;
         }
-        // keep additions that other components made on top of the default (the server charges the
-        // mmproj against the same budget)
+        // keep additions that other components made on top of the default. the mmproj is not
+        // charged here: it is passed to the fit as extra per-device memory and added after this
+        // replacement, so it is reserved on the device that owns it.
         params.fit_params_target[i] = margin + (cur - base_margin);
     }
     LOG_INF("%s: --fit margin %zu MiB (whole layers, fills the device like the measured optimum)\n",
@@ -424,4 +484,33 @@ void common_autotune_fit_post(common_params & params) {
     overrides[i].buft    = nullptr;
 
     LOG_INF("%s: %zu host-expert layers run their router on the CPU\n", __func__, host_layers.size());
+}
+
+//
+// phase 4: runtime context parameters that do not change the placement
+//
+
+void common_autotune_fit_post_ctx(common_params & params, llama_context_params & cparams) {
+    if (!params.auto_tune || !params.auto_tune_batch) {
+        return;
+    }
+    if (!autotune_has_vision(params) || !params.auto_tune_host_experts) {
+        return;
+    }
+
+    // The fit placed the layers with the 2048-token prompt batch, which is the measured optimum
+    // for text. An image prompt adds the projector work on top of the same device, and at long
+    // context the 2048-token text compute buffer no longer fits beside the placed layers even
+    // with a larger fit margin (measured at 256K: `vk::Queue::submit: ErrorOutOfDeviceMemory`
+    // for every fit margin from 512 to 1024 MiB). The placement is still the text-optimal one,
+    // so keep it and create the context with a smaller batch: 1024 succeeds at 256K while 1536
+    // still fails; below 32K the 2048 batch fits and is kept.
+    // one slot leaves enough device memory for the 2048-token image prefill at 256K; the cap
+    // is only needed when the user keeps multiple slots.
+    const uint32_t cap = 1024;
+    if (cparams.n_ctx > 32768 && cparams.n_seq_max > 1 && cparams.n_ubatch > cap) {
+        LOG_INF("%s: vision at ctx %u, ubatch %u -> %u for the image prefill\n",
+                __func__, cparams.n_ctx, cparams.n_ubatch, cap);
+        cparams.n_ubatch = cap;
+    }
 }

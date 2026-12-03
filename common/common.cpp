@@ -1268,6 +1268,14 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     // with --auto-tune the fit uses the measured-optimal margin instead of the 1 GiB default
     common_autotune_fit_target(params);
 
+    // the fit's extra per-device memory: the projector (set by the server) plus the automatic
+    // draft-head copy, which would otherwise overflow a device the fit already filled
+    std::vector<std::pair<ggml_backend_dev_t, size_t>> extra_mem = params.fit_extra_mem;
+    if (params.auto_tune_draft_head_bytes > 0 && params.auto_tune_draft_head_dev != nullptr) {
+        extra_mem.emplace_back(params.auto_tune_draft_head_dev, params.auto_tune_draft_head_bytes);
+    }
+    const auto * extra_device_mem = extra_mem.empty() ? nullptr : &extra_mem;
+
     const common_params_fit_status status = common_fit_params(params.model.get_paths(), &mparams, &cparams,
         params.tensor_split,
         params.tensor_buft_overrides.data(),
@@ -1275,11 +1283,15 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
         params.fit_params_min_ctx,
         has_draft || spec_mtp ? &extra : nullptr,
         params.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR,
-        /*partial_layers =*/ !params.auto_tune);
+        /*partial_layers =*/ !params.auto_tune,
+        extra_device_mem);
 
     if (status == COMMON_PARAMS_FIT_STATUS_SUCCESS) {
         common_autotune_fit_post(params);
     }
+
+    // after the placement is fixed, lower the runtime ubatch where vision needs the headroom
+    common_autotune_fit_post_ctx(params, cparams);
 }
 
 common_init_result::common_init_result(common_params & params, bool model_only) :

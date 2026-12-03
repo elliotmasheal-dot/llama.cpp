@@ -14,6 +14,7 @@
 #include <sstream>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 #include <map>
 #include <algorithm>
@@ -511,6 +512,12 @@ struct common_params {
     int32_t n_gpu_layers       = -1;    // number of layers to store in VRAM, -1 is auto, <= -2 is all
     bool    auto_tune          = true;  // derive the performance parameters (KV, MTP, batches, placement) automatically
     bool    auto_tune_router   = false; // internal: put the routers of the host-expert layers on the CPU after --fit
+    bool    auto_tune_batch    = false; // internal: the tuner chose the prompt batch sizes (safe to adjust after --fit)
+    bool    auto_tune_host_experts = false; // internal: the model does not fit the device, experts stay in host memory
+    // device memory the automatic draft-head copy will allocate after the fit; reserved by the
+    // fit like the projector, or the copy pushes an already-full device into WDDM paging
+    size_t  auto_tune_draft_head_bytes = 0;
+    ggml_backend_dev_t auto_tune_draft_head_dev = nullptr;
     int32_t main_gpu           = 0;     // the GPU that is used for scratch and small tensors
     float   tensor_split[128]  = {0};   // how split tensors should be distributed across GPUs
     bool    fit_params         = true;  // whether to fit unset model/context parameters to free device memory
@@ -520,6 +527,11 @@ struct common_params {
     // margin per device in bytes for fitting parameters to free memory:
     std::vector<size_t> fit_params_target = std::vector<size_t>(llama_max_devices(), 1024 * 1024*1024);
     bool fit_params_target_explicit = false; // -fitt was given: --auto-tune must not replace the margin
+
+    // memory that must stay free on a specific device for components the fit does not model,
+    // such as an offloaded multimodal projector. keyed by the device that owns the memory; the
+    // fit adds it to that device's margin, so it is reserved before layers are placed.
+    std::vector<std::pair<ggml_backend_dev_t, size_t>> fit_extra_mem;
 
     enum llama_split_mode split_mode = LLAMA_SPLIT_MODE_LAYER; // how to split the model across GPUs
     enum llama_load_mode  load_mode  = LLAMA_LOAD_MODE_AUTO; // how to load the model
@@ -637,6 +649,7 @@ struct common_params {
     // multimodal models (see tools/mtmd)
     struct common_params_model mmproj;
     bool mmproj_use_gpu = true;                 // use GPU for multimodal model
+    bool mmproj_offload_explicit = false;       // --mmproj-offload/-mmdev was given: --auto-tune must not change it
     ggml_backend_dev_t mmproj_device = nullptr; // GPU device to use for multimodal model
     bool no_mmproj = false;                     // explicitly disable multimodal model
     std::vector<std::string> image;             // path to image file(s) ; TODO: change the name to "media"

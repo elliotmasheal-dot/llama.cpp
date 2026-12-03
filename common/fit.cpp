@@ -272,7 +272,8 @@ static void common_params_fit_impl(
         const std::vector<std::string> & paths_model, struct llama_model_params * mparams, struct llama_context_params * cparams,
         float * tensor_split, struct llama_model_tensor_buft_override * tensor_buft_overrides,
         size_t * margins_s, uint32_t n_ctx_min, const common_fit_extra_model * extra, enum ggml_log_level log_level,
-        bool partial_layers) {
+        bool partial_layers,
+        const std::vector<std::pair<ggml_backend_dev_t, size_t>> * extra_device_mem) {
     if (mparams->split_mode == LLAMA_SPLIT_MODE_TENSOR) {
         throw common_params_fit_exception("llama_params_fit is not implemented for SPLIT_MODE_TENSOR, abort");
     }
@@ -381,7 +382,21 @@ static void common_params_fit_impl(
         margins.push_back(margins_s[0]);
     } else {
         for (size_t id = 0; id < nd; id++) {
-            margins.push_back(margins_s[id]);
+            int64_t margin = margins_s[id];
+            // reserve the memory of components the fit does not model (e.g. an offloaded mmproj)
+            // on the device that owns it. matching by device avoids depending on the global
+            // backend-device order, which differs from the model's device order (GPU first).
+            if (extra_device_mem != nullptr) {
+                for (const auto & [dev, bytes] : *extra_device_mem) {
+                    if (dev == devs[id]) {
+                        margin += bytes;
+                        LOG_TRC("%s: reserving %" PRId64 " MiB of extra memory on %s\n",
+                                __func__, (int64_t) bytes/MiB, ggml_backend_dev_name(dev));
+                        break;
+                    }
+                }
+            }
+            margins.push_back(margin);
         }
     }
 
@@ -1013,11 +1028,12 @@ enum common_params_fit_status common_fit_params(
         uint32_t n_ctx_min,
         const common_fit_extra_model * extra,
         ggml_log_level log_level,
-        bool partial_layers) {
+        bool partial_layers,
+        const std::vector<std::pair<ggml_backend_dev_t, size_t>> * extra_device_mem) {
     const int64_t t0_us = llama_time_us();
     common_params_fit_status status = COMMON_PARAMS_FIT_STATUS_SUCCESS;
     try {
-        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, partial_layers);
+        common_params_fit_impl(paths_model, mparams, cparams, tensor_split, tensor_buft_overrides, margins, n_ctx_min, extra, log_level, partial_layers, extra_device_mem);
         LOG_TRC("%s: successfully fit params to free device memory\n", __func__);
     } catch (const common_params_fit_exception & e) {
         LOG_WRN("%s: failed to fit params to free device memory: %s\n", __func__, e.what());

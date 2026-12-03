@@ -1819,6 +1819,33 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     bool    is_mem_shared = false;   // gemma4
     bool    chain_heads   = false;   // derived in the ctor: n_mtp_layers > 1 && !is_mem_shared
 
+    // ---- adaptive draft depth ------------------------------------------------------------
+    // The draft head agrees with the target far less on real text than on the repetitive
+    // content used for the speed benchmarks. Measured with synthetic acceptance at 4K and
+    // 32K, a row pays while its survival P(all drafts up to it accepted) stays above ~0.35:
+    // at 4K a fixed depth 5 with 0.8/0.35/0.12... survival runs at 17.6 TG against 23.6 for
+    // depth 1, while at 32K depth 2 (2.23 mean) beats both 1 (1.79) and 3 (2.38). Prose and
+    // Python survival decays to 0.25-0.27 after the first token and stops there; repetitive
+    // content keeps 0.9+ and keeps the full depth.
+    //
+    // Per position i, adapt_hits/adapt_cnt estimate that survival as (hits + 0.8)/(obs + 2):
+    // a prior at 0.4 (just above the threshold, so the first round measures the full depth)
+    // over a sliding window whose counts halve at 32. A raw ratio is too noisy at the handful
+    // of observations a probed position gets; an exponential average was biased by the
+    // asymmetric response a quick shrink needs (measured: true p=0.8 estimated at 0.3, and
+    // drafting stopped entirely). Every adapt_probe_every rounds one probe row beyond the cap
+    // keeps the deeper estimates fresh. Output is unchanged: drafts only propose.
+    std::vector<std::vector<uint16_t>> adapt_hits; // [n_seq][adapt_max]
+    std::vector<std::vector<uint16_t>> adapt_cnt;  // [n_seq][adapt_max]
+    std::vector<int32_t> adapt_cap;               // [n_seq] depth used by the last round
+    std::vector<int32_t> n_draft_last;            // [n_seq] drafts produced by the last draft()
+    std::vector<bool>    adapt_pending;           // [n_seq] a fresh draft awaits its accept()
+    std::vector<int32_t> adapt_next_probe;        // [n_seq] round of the next probe
+    std::vector<int32_t> adapt_rounds;            // [n_seq] drafted rounds in this request
+    int32_t adapt_max          = 0;               // configured n_max, clamped by the trained heads
+    float   adapt_min_p        = 0.35f;           // row survival threshold (measured, 4K and 32K)
+    int32_t adapt_probe_every  = 8;               // rounds between probes of the next row
+
     // Per-sequence cross-batch carryover: pair (h_p, x_{p+1}) at MTP pos p+1.
     // The last h-row of one process() call needs the first token of the NEXT
     // call to pair with, so it's stashed here until that next call fires.
@@ -1936,6 +1963,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         }
         this->n_max = this->params.n_max;
 
+        // adaptive draft depth state; LLAMA_SPEC_ADAPT_MIN_P / _PROBE tune it, 0 disables
+        adapt_max = std::max(1, this->params.n_max);
+        if (const char * env = getenv("LLAMA_SPEC_ADAPT_MIN_P")) {
+            adapt_min_p = std::max(0.0f, std::min(1.0f, (float) atof(env)));
+        }
+        if (const char * env = getenv("LLAMA_SPEC_ADAPT_PROBE")) {
+            adapt_probe_every = std::max(0, atoi(env));
+        }
+        if (adapt_min_p <= 0.0f) {
+            SPC_INF("%s: adaptive draft depth disabled (LLAMA_SPEC_ADAPT_MIN_P=0)\n", __func__);
+        } else {
+            SPC_INF("%s: adaptive draft depth, a row pays above p=%.2f (probe every %d rounds)\n",
+                    __func__, (double) adapt_min_p, adapt_probe_every);
+        }
+        adapt_hits.assign(n_seq, std::vector<uint16_t>(adapt_max, 0));
+        adapt_cnt .assign(n_seq, std::vector<uint16_t>(adapt_max, 0));
+        adapt_cap        .assign(n_seq, adapt_max);
+        n_draft_last     .assign(n_seq, 0);
+        adapt_pending    .assign(n_seq, false);
+        adapt_next_probe .assign(n_seq, 1);
+        adapt_rounds     .assign(n_seq, 0);
+
         pending_h.assign(n_seq, std::vector<float>(n_embd, 0.0f));
 
         i_last.assign(n_seq, -1);
@@ -2003,6 +2052,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
         // reset here rather than per round, or two identical requests differ
         common_sampler_reset(smpls[seq_id].get());
+
+        // a new request starts from a clean depth estimate: optimistic (full depth), the first
+        // rounds measure the content and shrink the depth where the rows do not land
+        adapt_hits[seq_id].assign(adapt_max, 0);
+        adapt_cnt [seq_id].assign(adapt_max, 0);
+        adapt_cap[seq_id]         = adapt_max;
+        n_draft_last[seq_id]      = 0;
+        adapt_pending[seq_id]     = false;
+        adapt_next_probe[seq_id]  = 1;
+        adapt_rounds[seq_id]      = 0;
 
         const int32_t N = (int32_t) prompt.size();
         if (N <= 0) {
@@ -2227,6 +2286,28 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         return true;
     }
 
+    // P(all drafts up to position i are accepted), with a weak prior at 0.4. the prior is at
+    // the bias of the decision, so a position that was just probed and missed falls below the
+    // threshold immediately; an optimistic prior (0.8) needed several misses and kept the
+    // controller one row too deep for a few rounds after every probe (measured at 32K:
+    // 21.8 TG against 25.9 for the same sustained depth).
+    float adapt_surv(llama_seq_id seq_id, int32_t i) const {
+        return ((float) adapt_hits[seq_id][i] + 0.8f) / ((float) adapt_cnt[seq_id][i] + 2.0f);
+    }
+
+    // longest draft prefix whose next row still clears the cost threshold; 0 = do not draft
+    int32_t adapt_depth(llama_seq_id seq_id, int32_t cap_max) const {
+        if (adapt_min_p <= 0.0f) {
+            return cap_max;
+        }
+        int32_t cap = 0;
+        const int32_t lim = std::min(cap_max, adapt_max);
+        while (cap < lim && adapt_surv(seq_id, cap) >= adapt_min_p) {
+            cap++;
+        }
+        return cap;
+    }
+
     void draft(common_speculative_draft_params_vec & dparams) override {
         auto & ctx_dft = params.ctx_dft;
 
@@ -2240,6 +2321,43 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             auto & dp = dparams[seq_id];
 
             if (!dp.drafting) {
+                continue;
+            }
+
+            // adaptive draft depth: cap this round at the prefix whose rows still pay for
+            // themselves. Every adapt_probe_every rounds one probe row beyond the cap keeps
+            // the estimates fresh for positions the cap currently excludes (see adapt_* above).
+            const int32_t cap_max     = std::min(dp.n_max, adapt_max);
+            const int32_t cap_learned = adapt_depth(seq_id, cap_max);
+
+            adapt_rounds[seq_id]++;
+            // probes add exactly the first row beyond the learned cap: that is the row whose
+            // value the estimates have not been able to update (nothing beyond a rejected
+            // row is observed), and it is cheap when the content did not become predictable
+            const bool    probe       = adapt_probe_every > 0 &&
+                                        cap_learned < cap_max &&
+                                        adapt_rounds[seq_id] >= adapt_next_probe[seq_id];
+            if (probe) {
+                adapt_next_probe[seq_id] = adapt_rounds[seq_id] + adapt_probe_every;
+            }
+            const int32_t cap         = probe ? std::min(cap_max, cap_learned + 1) : cap_learned;
+
+            adapt_cap[seq_id]         = cap;
+            adapt_pending[seq_id]     = false;
+
+            static const bool adapt_trace = getenv("LLAMA_SPEC_ADAPT_TRACE") != nullptr;
+            if (adapt_trace) {
+                fprintf(stderr, "[adapt] seq %d round %3d cap %d learned %d probe %d thr %.2f surv",
+                        (int) seq_id, adapt_rounds[seq_id], cap, cap_learned, (int) probe,
+                        (double) adapt_min_p);
+                for (int32_t i = 0; i < adapt_max; ++i) {
+                    fprintf(stderr, " %.2f", (double) adapt_surv(seq_id, i));
+                }
+                fprintf(stderr, "\n");
+            }
+
+            if (cap <= 0) {
+                // the next row does not pay for its verify cost: decode this round plainly
                 continue;
             }
 
@@ -2403,7 +2521,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
                 }
 
-                if (params.n_max <= (int) result.size()) {
+                if (params.n_max <= (int) result.size() || (int) result.size() >= adapt_cap[seq_id]) {
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
@@ -2459,12 +2577,42 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             if (dp.result->size() < (size_t) params.n_min) {
                 dp.result->clear();
             }
+
+            // the next accept() reports how far the target accepted this draft
+            n_draft_last[seq_id]  = (int32_t) dp.result->size();
+            adapt_pending[seq_id] = !dp.result->empty();
         }
     }
 
     void accept(llama_seq_id seq_id, uint16_t n_accepted, bool /*is_other*/) override {
         if (seq_id < 0 || seq_id >= (llama_seq_id) n_seq) {
             return;
+        }
+
+        // adaptive draft depth: the survival of every drafted position in this round is either
+        // 1 (accepted prefix) or 0 (the first rejected row and everything after it)
+        if (adapt_pending[seq_id]) {
+            adapt_pending[seq_id] = false;
+
+            static const bool adapt_trace = getenv("LLAMA_SPEC_ADAPT_TRACE") != nullptr;
+            if (adapt_trace) {
+                fprintf(stderr, "[adapt] seq %d accepted %d / drafted %d\n",
+                        (int) seq_id, (int) n_accepted, n_draft_last[seq_id]);
+            }
+
+            const int32_t n = std::min(n_draft_last[seq_id], adapt_max);
+            for (int32_t i = 0; i < n; ++i) {
+                const bool hit = i < (int32_t) n_accepted;
+                uint16_t & h = adapt_hits[seq_id][i];
+                uint16_t & c = adapt_cnt [seq_id][i];
+                h += hit ? 1 : 0;
+                c += 1;
+                if (c >= 32) {
+                    // keep a sliding window instead of the whole request
+                    h = (uint16_t) ((h + 1) / 2);
+                    c = (uint16_t) ((c + 1) / 2);
+                }
+            }
         }
 
         if (fuse[seq_id].valid) {

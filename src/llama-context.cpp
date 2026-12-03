@@ -5038,9 +5038,9 @@ static void llama_context_init_mtp_draft_head(llama_context * ctx, llama_context
         return;
     }
 
-    LLAMA_LOG_INFO("%s: MTP draft head fits on %s (need %zu MiB, free %zu MiB, reserve %zu MiB, total %zu, used %zu)\n",
+    LLAMA_LOG_INFO("%s: MTP draft head fits on %s (need %zu MiB, free %zu MiB [driver %zu MiB], reserve %zu MiB, total %zu, used %zu)\n",
             __func__, ggml_backend_dev_name(dev), need / 1024 / 1024, free_est / 1024 / 1024,
-            reserve / 1024 / 1024, total / 1024 / 1024, used / 1024 / 1024);
+            free_drv / 1024 / 1024, reserve / 1024 / 1024, total / 1024 / 1024, used / 1024 / 1024);
 
     if (!model->load_draft_head(type)) {
         LLAMA_LOG_INFO("%s: MTP draft head copy not created, drafting with the target head\n", __func__);

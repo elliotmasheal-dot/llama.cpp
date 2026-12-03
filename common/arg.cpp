@@ -907,6 +907,7 @@ static bool common_params_parse_ex(int argc, char ** argv, common_params_context
     if (params.mmproj_use_gpu && params.mmproj_device == nullptr && !params.devices.empty()) {
         params.mmproj_device = params.devices.front();
         params.mmproj_use_gpu = params.mmproj_device != nullptr;
+        params.mmproj_offload_explicit = true;
     }
 
     if (params.prompt_cache_all && (params.interactive || params.interactive_first)) {
@@ -2582,6 +2583,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         string_format("whether to enable GPU offloading for multimodal projector (default: %s)", params.mmproj_use_gpu ? "enabled" : "disabled"),
         [](common_params & params, bool value) {
             params.mmproj_use_gpu = value;
+            params.mmproj_offload_explicit = true;
         }
     ).set_examples(mmproj_examples).set_env("LLAMA_ARG_MMPROJ_OFFLOAD"));
     add_opt(common_arg(
@@ -2590,6 +2592,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         "device to use for multimodal projector (none = don't offload, default: follows --device)\n"
         "use --list-devices to see a list of available devices",
         [](common_params & params, const std::string & value) {
+            params.mmproj_offload_explicit = true;
             if (value == "none") {
                 params.mmproj_use_gpu = false;
                 params.mmproj_device  = nullptr;

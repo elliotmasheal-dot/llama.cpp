@@ -10,9 +10,10 @@ build/bin/llama-server -m model.gguf -c 262144
 
 Everything else that the optimization work measured by hand is filled in: KV cache types, MTP
 speculative decoding and its draft depth, the draft-only low-precision output head, prompt batch
-sizes, pinned loading, the expert placement budget, and the CPU router of the host-expert layers.
+sizes, pinned loading, the expert placement budget, the CPU router of the host-expert layers, the
+number of server slots, and the device of a multimodal projector.
 Explicit flags always win; `--auto-tune off` restores the previous behavior (upstream `--fit`
-with a 1 GiB margin and default KV types).
+with a 1 GiB margin, default KV types, four server slots and a GPU projector).
 
 ## What is derived from what
 
@@ -25,6 +26,9 @@ with a 1 GiB margin and default KV types).
 | load mode | file size | device size, host RAM | — |
 | expert placement (`--fit` budget) | expert layer sizes | device free memory | KV + compute + draft state |
 | CPU router | expert count | — | enabled above 8K |
+| server slots | model does not fit the device (host experts) | — | `-np` auto → 1 |
+| projector device | `--mmproj` given | device total, KV cache size | GPU when KV ≤ 5% of the device, else CPU (host experts) |
+| vision ubatch | — | — | 2048 with one slot; capped at 1024 with more slots above 32K |
 
 The full measured model is in [optimization-plan.md](optimization-plan.md); this document records
 the rules and the numbers behind them.
@@ -38,14 +42,54 @@ and then `q4_0`. On the reference machine (8 GiB dGPU) a 256K context therefore 
 (1.5 GiB, PPL +0.15% at the c512 gate); the same context on a 24 GiB device would keep `q8_0`.
 
 **MTP speculative decoding.** Models that ship a NextN block (`nextn_predict_layers > 0`) get
-`--spec-type draft-mtp` automatically for the CLI, server and completion tools. The draft depth
-trades verify-batch size for accepted tokens: 5 at short context, 3 above 8K (R9/R15/R17). The
-target verifies every token with its exact head, so the output distribution is unchanged.
+`--spec-type draft-mtp` automatically for the CLI, server and completion tools. The configured
+draft depth is an upper bound: 5 at short context, 3 above 8K (R9/R15/R17); the runtime narrows
+it per round (next paragraph). The target verifies every token with its exact head, so the output
+distribution is unchanged.
+
+**Adaptive draft depth.** The speed benchmark's prompt is highly repetitive, so it accepts nearly
+every draft token. Real text does not: on the downloaded corpora the first draft token is accepted
+on 68–98% of rounds, but a third consecutive one only ~20–30% on prose and code. A fixed depth 5
+therefore pays for four verify rows per round on drafts that cannot land, and on a host-expert
+model every extra row costs a CPU expert-union pass. Measured at 4096 (no head copy, one run):
+depth 5 gave 15.6–15.7 TG on Shakespeare and Python — below plain decoding (18.0–18.5) — while
+depth 1 gave 21.2 and 20.8.
+
+The runtime estimates `P(the first i drafts are accepted)` per position as
+`(hits + 0.8) / (observations + 2)` over a sliding window (the counts halve at 32; the 0.4 prior
+lets the first round measure the full depth), and drafts the longest prefix whose next row is
+expected to clear `p = 0.35`. One probe row beyond the cap every 8 rounds keeps the deeper
+estimates fresh. A landed probe does not shorten the interval: a single hit is common on a row
+whose survival is far below the threshold, and re-probing on every hit made a 28%-survival row a
+fifth of the rounds (32K: mean 1.92 vs 1.80, 23.9 vs 25.4 TG).
+
+The threshold and the estimator were checked with the synthetic-acceptance mode
+(`--spec-synth-rates`), which gives every depth the same per-position distribution:
+
+| context | survival rates | fixed 1 | fixed 2 | fixed 3 | fixed 5 | adaptive |
+|---|---:|---:|---:|---:|---:|---:|
+| 4096 | 0.8/0.35/0.12/0.04/0.01 | **23.6** | 23.0 | — | 17.6 | 23.4 |
+| 32768 | 0.8/0.35/0.12 | 24.5 | **25.9** | 23.2 | — | 23.9 |
+| 32768 | 0.99/0.95/0.9 | — | — | 35.3 | — | **35.6** |
+
+TG at one slot, 1.5k prompt, n=256. The 32K prose row is the threshold's boundary case: the second
+row's survival is exactly 0.35, the estimate oscillates around the threshold and the controller
+half-commits. Real content does not sit on it (measured second-token survival 0.25–0.27 for prose
+and Python, 0.73+ for enwik8/technical/Chinese). At high acceptance the full configured depth is
+kept, so the benchmark-shaped content is unchanged.
+
+`LLAMA_SPEC_ADAPT_MIN_P=0` restores a fixed depth, `LLAMA_SPEC_ADAPT_PROBE=<n>` changes the probe
+period and `LLAMA_SPEC_ADAPT_TRACE=1` prints every round's cap and survival estimates.
 
 **Draft head copy.** A draft-only `q4_0` copy of the output head makes a draft step 1.9x cheaper.
 The copy is built automatically when the output head is q8/q6/q5/q4/f16 and the runtime's own
-guard leaves room for it (`total - used >= max(compute, 768 MiB) + copy`, R17). If the placement
-is tight the guard refuses the copy and drafting uses the target head.
+guard leaves room for it (`total - used >= max(compute, 768 MiB) + copy`, R17). Its memory is now
+reserved through the fit (`fit_extra_mem`, like the projector): without the reservation the fit
+fills the device to its 192 MiB margin and the copy overflows it into WDDM paging — measured at
+4096 with an identical layer placement, that cost 20–25% TG (147 → 182 ms/round) on every content.
+With the reservation the fit places one (partial) layer less and the copy is 4–6% faster per round
+on prose. If the placement is tight the guard still refuses the copy and drafting uses the target
+head.
 
 **Batch sizes.** ≤ 8K: 512/512, which keeps the verify compute buffer small. Above: 2048/2048,
 which amortizes the expert uploads over the prompt (~2x PP on long prompts, R7/R9).
@@ -71,6 +115,51 @@ where the paging cliff is (measured collapse to 22–24 t/s; see the fit's margi
 **CPU router.** Above 8K the routers of the host-expert layers move to the CPU, which removes one
 GPU→CPU sync point per layer (R7: +13% TG at 10k; neutral at short context).
 
+**Server slots.** When the model does not fit the device and `-np` is left at auto, the server
+uses one slot instead of the default four. With four unified slots the per-slot contexts compete
+for the device compute buffers that the expert uploads need. Measured at 256K (Q4_K_XL, Q8_0
+projector, same placement): one slot **36.4 TG / 650 PP**, four slots **27.6 TG / 493 PP**. A
+first image request also slowed every later text request by ~30% on the other slots; with one
+slot the cost is ~3%. Pass `-np N` to keep N slots.
+
+**Long-context placement.** At 256K on the reference 8 GiB device the target KV (q4_0,
+1.4 GiB), the MTP context's own f16 KV (0.5 GiB), the two compute buffers at a 2048-token
+ubatch (1.36 GiB), the weight-copy slots (630 MiB), the delta-net rollback snapshots
+(251 MiB), the draft head copy (273 MiB) and the dense weights (~1.5 GiB) leave room for two
+expert layers; 39–40 layers stay in host memory (19.3 GiB). That is the decode profile —
+dGPU compute ~30%, CPU ~60% — and it is not a tuning error: decode is the strict
+attention → host-expert chain, and the GPU has no more experts to run. The one lever that
+improves TG and host RAM together is the context: 131072 (q8_0 KV, three layers) measured
++3% TG and −0.46 GiB host on the same prompt, 65536 four layers. The MTP context's KV and
+ubatch must stay at their defaults: quantizing the draft KV or halving its ubatch to free
+memory collapses decode (measured, optimization-plan R19a).
+
+**Multimodal projector.** An offloaded projector is charged against the device budget through
+`fit_extra_mem`, so it displaces expert layers. With host experts and no explicit
+`--mmproj-offload`/`-mmdev`, the projector stays on the CPU when the KV cache is more than 5% of
+the device, otherwise it is offloaded. The 5% threshold is where the text cost of the device
+memory overtakes the image speedup. Measured with a Q8_0 projector (BF16 is ~5–10% slower on the
+image path and costs ~0.3 GiB more device memory):
+
+| context | text TG / 10k PP | CPU projector TG / PP / image PP | GPU projector TG / PP / image PP |
+|---|---:|---:|---:|
+| 4096 | 47.1 / — | 33.3 / — / 56.5 | **43.3 / — / 88.5** |
+| 32768 | 38.8 / 626 | 37.0 / 623 / 59.2 | **35.6 / 649 / 84.2** |
+| 131072 | 36.6 / 644 | **36.2 / 645 / 57.6** | 25.3 / 607 / 68–75 |
+| 262144 | 36.5 / 648 | **34.9 / 646 / 56.7** | 23.5 / 555 / 73.9 |
+
+One slot, `-ub/-b` left to the tuner (512 at 4K, 2048 above). Image PP is the same 640×488 JPEG
+(319 prompt tokens), `cache_prompt=false`. The Q8_0 projector is 586 MiB instead of the BF16
+861 MiB; BF16 is ~5–10% slower on the image path and costs ~0.3 GiB more device memory. At 4K the
+CPU projector is useless: the model is already close to CPU-bound, and the projector's host
+memory and thread pool cost ~29% TG. At long context the offloaded projector costs 31–34% TG for
+1.3–1.4x image speed, so the CPU wins.
+
+With more than one slot the 2048-token text compute buffer no longer fits beside the placed
+layers at long context; the tuner then creates the context with `n_ubatch = 1024` (256K image
+prefill fails at 1536 and 2048, succeeds at 1024). One slot keeps 2048 because it leaves enough
+device memory for the image prefill.
+
 ## Validation (reference machine, Qwen3.6-35B-A3B Q4_K_XL)
 
 `llama-cli`, greedy (`--temp 0 --top-k 1 --seed 1234`), short prompt, one run each. The
@@ -88,6 +177,36 @@ The acceptance rate differs between placements (CPU and GPU expert kernels are n
 so the token rates are compared on content where both runs report the same acceptance; where they
 differ the accepted-token rate is within 2–6%.
 
+**Real content.** `scripts/bench/real_task_bench.py`, `llama-server` one slot, greedy, one run
+each. Prompts are 1.5k-token slices at 4096 (n=256) or 8k-token prompts at 32768 (n=192) from the
+downloaded corpora. Plain decoding has no draft head copy and uses the same fit, so the comparison
+is end to end; the acceptance column is what the adaptive depth uses.
+
+| prompt | context | plain TG | auto TG | accept / mean |
+|---|---:|---:|---:|---|
+| Shakespeare | 4096 | 18.5 | **23.1** | 0.61 / 2.21 |
+| CPython | 4096 | 18.0 | **25.2** | 0.83 / 2.32 |
+| enwik8 prose | 4096 | 18.2 | **31.5** | 0.88 / 3.45 |
+| Rust | 4096 | 18.3 | **37.9** | 0.96 / 5.80 |
+| technical docs | 4096 | 17.9 | **24.7** | 0.70 / 2.41 |
+| Chinese | 4096 | 17.9 | **24.1** | 0.55 / 3.30 |
+| Shakespeare | 32768 | 13.9* | **20.3** | 0.57 / 1.67 |
+| CPython | 32768 | 18.0 | **26.0** | 0.79 / 2.83 |
+| technical docs | 32768 | 18.4 | **29.2** | 0.81 / 3.22 |
+| Chinese | 32768 | 17.4 | **31.4** | 0.93 / 3.75 |
+
+\* the first request after a model load is slower; the stable plain rate at 32768 is the 17–18
+TG of the other rows. The 256K context gives the same rate at the same prompt length (measured
+21.3 / 28.6 / 29.3 TG on Shakespeare / technical docs / Chinese). The gap to the 30–43 TG
+headline numbers is the content: the speed and digit prompts accept nearly every draft, the
+realistic corpora do not.
+
+Sampling (`temperature 0.7`, rejection verification) measures the same rates as greedy in the
+same server process — 22.2 vs 22.3 TG on Shakespeare, 19.4 vs 19.7 on CPython, 21.2 vs 22.8 on
+technical docs — so the numbers are not specific to greedy decoding. Benchmarks must run with
+the machine idle: a background download extended a model load from 25 s to 268 s and depressed
+every rate by ~40% in one run.
+
 **Quality.** Perplexity with auto at the frozen c512 corpus: **6.7507** against the Q4_K_XL
 reference 6.7566 (−0.09%, gate ±0.5%). The MoE expert cache is disabled with MTP (as before), the
 draft head copy cannot change the output, and the KV compression at 256K is within the gate.
@@ -95,8 +214,12 @@ draft head copy cannot change the output, and the KV compression at 256K is with
 ## Behavior details
 
 - Only unset parameters are changed. `-ctk/-ctv`, `-ub/-b`, `--spec-type`, `--spec-draft-n-max`,
-  `--spec-draft-head-quant`, `-fitt` and any tensor placement override (`-ncmoe`, `-cmoe`, `-ot`)
-  are left alone; when a placement override is present the tuner does nothing at all.
+  `--spec-draft-head-quant`, `-fitt`, `-np` (`--parallel`), `--mmproj-offload`/`--no-mmproj-offload`,
+  `-mmdev` and any tensor placement override (`-ncmoe`, `-cmoe`, `-ot`) are left alone; when a
+  placement override is present the tuner does nothing at all.
+- The mmproj is not added to `--fit-target`: the server passes its measured per-device usage to
+  the fit as extra memory, so it is reserved on the device that owns it (the backend registry
+  order differs from the model's GPU-first device order).
 - `LLAMA_SPEC_DRAFT_HEAD_QUANT` still works and takes precedence over the automatic choice
   (`none` disables the copy). `LLAMA_MOE_CPU_ROUTER=0` disables the automatic CPU router.
 - `llama-bench` has its own argument parser and does not use the tuner; pass its configs
@@ -114,6 +237,17 @@ build/bin/llama-cli -m model.gguf -c 4096 -st -n 128 -p "Continue the digit sequ
 
 # long context: PP ~650 with a 10k-token prompt
 build/bin/llama-cli -m model.gguf -c 262144 -st -n 32 -f prompt-10k.txt --temp 0 --top-k 1 --seed 1234
+
+# vision: the projector device and the server slot count are derived
+build/bin/llama-server -m model.gguf --mmproj mmproj-Q8_0.gguf -c 262144
+
+# real content: per-corpus TG and draft acceptance (plain, auto, and 32K/8k prompts)
+python scripts/bench/real_task_bench.py --spec auto
+python scripts/bench/real_task_bench.py --ctx 32768 --prompt-chars 32000 --n-predict 192
+
+# controlled depth check: synthetic acceptance gives every depth the same distribution
+python scripts/bench/real_task_bench.py --spec draft-mtp --n-max 5 \
+    --synth-rates 0.8,0.35,0.12,0.04,0.01 --only shakespeare
 
 # A/B against the pre-tuner behavior
 build/bin/llama-cli -m model.gguf -c 4096 --auto-tune off ...

@@ -1287,29 +1287,22 @@ private:
             mmproj_usage_t_us = ggml_time_us() - t_start;
         }
 
-        // optionally fit mmproj memory usage
-        // on resume params_base already holds the margin from the first load
-        if (has_mmproj && params_base.fit_params && !is_resume) {
+        // charge the mmproj against the fit budget; the fit matches the devices by pointer, so
+        // the memory is reserved on the device that owns it regardless of the backend-device
+        // order (the model's devices are GPU-first, the backend registry is not).
+        // rebuild on every load: a resume re-measures the projector and must not double-charge.
+        params_base.fit_extra_mem.clear();
+        if (has_mmproj && params_base.fit_params) {
             const auto & mmproj_mem = mmproj_usage.backend_mem_usage;
             const int64_t t_elapsed = mmproj_usage_t_us;
             if (!mmproj_mem.empty()) {
                 size_t total = 0;
-                for (auto & [dev, size] : mmproj_mem) {
+                for (const auto & [dev, size] : mmproj_mem) {
                     total += size;
+                    SRV_DBG("[mtmd] reserving %.2f MiB for the mmproj on device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
+                    params_base.fit_extra_mem.emplace_back(dev, size);
                 }
                 SRV_TRC("[mtmd] estimated worst-case memory usage of mmproj is %.2f MiB (took %.2f ms)\n", total / (1024.0 * 1024.0), t_elapsed / 1000.0);
-                GGML_ASSERT(!params_base.fit_params_target.empty());
-                for (auto & [dev, size] : mmproj_mem) {
-                    for (size_t i = 0; i < ggml_backend_dev_count(); i++) {
-                        if (ggml_backend_dev_get(i) == dev) {
-                            if (i < params_base.fit_params_target.size()) {
-                                SRV_DBG("[mtmd] adding %.2f MiB to fit_params_target for device %s\n", size / (1024.0 * 1024.0), ggml_backend_dev_name(dev));
-                                params_base.fit_params_target[i] += size;
-                            }
-                            break;
-                        }
-                    }
-                }
             } else {
                 SRV_ERR("%s", "[mtmd] failed to get memory usage of mmproj\n");
             }
