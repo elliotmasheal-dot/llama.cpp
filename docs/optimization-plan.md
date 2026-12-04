@@ -219,9 +219,10 @@ device-local 时，QSA 的 MTP 只允许到 `dev_total/MiB×16+4096`（8 GiB →
 ④ **单流 CPU/GPU 真并行：边界**。层间是严格依赖（attention→FFN→下一层），单 token 无法把
 CPU 专家与 GPU attention 重叠；同层唯一的独立分支是 shared expert/router（GPU）与 routed
 experts（CPU），量级约 1–4%。实测“整层 CPU 分组”（32 层整层放 CPU）**6.9 vs 17.9 TG**，GPU
-attention/GDN 移到 CPU 的代价远大于省下的 handoff；iGPU/按专家搬 GPU 也已在前几轮否决。真正
-可重叠的是多请求/多 verify 行的双流执行器，需要新的调度器，不在本轮风险内。因此本轮落地的是
-“资源允许时启用、超预算关闭”的窗口/verify 公式，而不是伪并行。
+attention/GDN 移到 CPU 的代价远大于省下的 handoff；把 shared expert 分支移到 routed MoE 之前、
+让 GPU shared 先于 CPU routed 提交也**中性**（1M 21.9 vs 22.6，256K 15.5 vs 15.6）；iGPU/按专家
+搬 GPU 也已在前几轮否决。真正可重叠的是多请求/多 verify 行的双流执行器，需要新的调度器，不在
+本轮风险内。因此本轮落地的是“资源允许时启用、超预算关闭”的窗口/verify 公式，而不是伪并行。
 
 ⑤ **质量**：窗口只影响 draft 提案，target 逐 token 校验；Qwen4 16k slice PPL 6.8937、Qwen3.6
 文档口径 6.7566 均不变。
