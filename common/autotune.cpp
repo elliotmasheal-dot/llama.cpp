@@ -584,7 +584,8 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     // --- prompt batch sizes ------------------------------------------------
     // short contexts: the smaller batch keeps the verify compute buffer small (measured +3-5%)
     // long contexts: large ubatches amortize the expert uploads over the prompt (~2x PP)
-    if (params.n_ubatch == 512 && params.n_batch == 2048) {
+    if (!params.n_ubatch_explicit && !params.n_batch_explicit &&
+            params.n_ubatch == 512 && params.n_batch == 2048) {
         if (ctx_set && params.n_ctx <= 8192) {
             params.n_ubatch = 512;
             params.n_batch  = 512;
