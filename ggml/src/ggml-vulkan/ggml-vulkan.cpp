@@ -1485,6 +1485,14 @@ static uint32_t fa_block_bytes(ggml_type t) {
     return (uint32_t) ggml_type_size(t);
 }
 
+// 32-element V unit used by the fused ATTN_PV kernel: one quant block, or 32 f16/f32 elements
+static uint32_t attn_pv_unit_bytes(ggml_type t) {
+    if (t == GGML_TYPE_F16 || t == GGML_TYPE_F32) {
+        return 32u * (uint32_t) ggml_type_size(t);
+    }
+    return (uint32_t) ggml_type_size(t);
+}
+
 static std::vector<uint32_t> get_fa_spec_constants(const vk_fa_pipeline_state& state) {
     return {
         /* 0 WorkGroupSize   */ state.workgroup_size,
@@ -3531,6 +3539,15 @@ void ggml_vk_load_shaders(vk_device& device, vk_pipeline requested) {
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q5_1], "dequant_q5_1", dequant_q5_1_len, dequant_q5_1_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q8_0], "dequant_q8_0", dequant_q8_0_len, dequant_q8_0_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant_transpose[GGML_TYPE_Q8_0], "dequant_q8_0_transpose", dequant_q8_0_transpose_len, dequant_q8_0_transpose_data, "main", 2, 5 * sizeof(uint32_t), {256 * 16, 1, 1}, {}, 1);
+
+    // fused softmax + P*dequant(V) for the GEMM prefill path
+    ggml_vk_create_pipeline(device, device->pipeline_attn_pv[GGML_TYPE_Q8_0], "attn_pv_q8_0", attn_pv_q8_0_len, attn_pv_q8_0_data, "main", 5, sizeof(vk_op_attn_pv_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_attn_pv[GGML_TYPE_Q5_1], "attn_pv_q5_1", attn_pv_q5_1_len, attn_pv_q5_1_data, "main", 5, sizeof(vk_op_attn_pv_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_attn_pv[GGML_TYPE_Q4_0], "attn_pv_q4_0", attn_pv_q4_0_len, attn_pv_q4_0_data, "main", 5, sizeof(vk_op_attn_pv_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_attn_pv[GGML_TYPE_Q4_1], "attn_pv_q4_1", attn_pv_q4_1_len, attn_pv_q4_1_data, "main", 5, sizeof(vk_op_attn_pv_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_attn_pv[GGML_TYPE_Q5_0], "attn_pv_q5_0", attn_pv_q5_0_len, attn_pv_q5_0_data, "main", 5, sizeof(vk_op_attn_pv_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_attn_pv[GGML_TYPE_F16],  "attn_pv_f16",  attn_pv_f16_len,  attn_pv_f16_data,  "main", 5, sizeof(vk_op_attn_pv_push_constants), {1, 1, 1}, {}, 1);
+    ggml_vk_create_pipeline(device, device->pipeline_attn_pv[GGML_TYPE_F32],  "attn_pv_f32",  attn_pv_f32_len,  attn_pv_f32_data,  "main", 5, sizeof(vk_op_attn_pv_push_constants), {1, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q2_K], "dequant_q2_k", dequant_q2_k_len, dequant_q2_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q3_K], "dequant_q3_k", dequant_q3_k_len, dequant_q3_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 64, 1, 1}, {}, 1);
     ggml_vk_create_pipeline(device, device->pipeline_dequant[GGML_TYPE_Q4_K], "dequant_q4_k", dequant_q4_k_len, dequant_q4_k_data, "main", 2, 5 * sizeof(uint32_t), {256 * 32, 1, 1}, {}, 1);
@@ -11369,6 +11386,59 @@ void ggml_vk_lightning_indexer(ggml_backend_vk_context * ctx, vk_context& subctx
         pc, {n_tiles_kv, n_tiles_t, n_streams});
 }
 
+void ggml_vk_attn_pv(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
+    const ggml_tensor * v     = dst->src[0];
+    const ggml_tensor * kq    = dst->src[1];
+    const ggml_tensor * mask  = dst->src[2];
+    const ggml_tensor * state = dst->src[3];
+
+    vk_pipeline pipeline = ctx->device->pipeline_attn_pv[v->type];
+    GGML_ASSERT(pipeline != nullptr);
+    ggml_pipeline_request_descriptor_sets(ctx, pipeline, 1);
+
+    const uint32_t n_kv  = (uint32_t) kq->ne[0];   // KV rows of this chunk
+    const uint32_t nq    = (uint32_t) kq->ne[1];
+    const uint32_t nh    = (uint32_t) kq->ne[2];
+    const uint32_t nkv   = (uint32_t) v->ne[2];
+    const uint32_t unit  = attn_pv_unit_bytes(v->type);
+    const uint32_t flags = (uint32_t) ggml_get_op_params_i32(dst, 1);
+    const uint32_t kv_off = (uint32_t) ggml_get_op_params_i32(dst, 2);
+
+    float scale = 1.0f;
+    memcpy(&scale, dst->op_params, sizeof(float));
+
+    const vk_op_attn_pv_push_constants pc = {
+        n_kv, kv_off, nq, nh, nkv,
+        (uint32_t) (v->nb[1] / unit),
+        (uint32_t) (v->nb[2] / unit),
+        (uint32_t) (kq->nb[1] / sizeof(float)),
+        (uint32_t) (kq->nb[2] / sizeof(float)),
+        mask ? (uint32_t) (mask->nb[1] / sizeof(float)) : 0u,
+        (uint32_t) (dst->nb[1] / sizeof(float)),
+        state ? (uint32_t) (state->nb[1] / sizeof(float)) : 0u,
+        flags,
+        scale,
+    };
+
+    // the mask / state descriptors are mandatory; bind other buffers as unused placeholders
+    const ggml_tensor * mask_t  = mask  ? mask  : kq;
+    const ggml_tensor * state_t = state ? state : dst;
+
+    if (getenv("GGML_VK_ATTN_PV_DEBUG")) {
+        fprintf(stderr, "[attn_pv] n_kv=%u kv_off=%u nq=%u nh=%u nkv=%u flags=%u vtype=%s grid=(%u,%u,%u)\n",
+                n_kv, kv_off, nq, nh, nkv, flags, ggml_type_name(v->type),
+                CEIL_DIV(CEIL_DIV(nq, 8), pipeline->wg_denoms[0]), CEIL_DIV(nkv, pipeline->wg_denoms[1]), 1);
+    }
+
+    ggml_vk_dispatch_pipeline(ctx, subctx, pipeline,
+        {ggml_vk_tensor_subbuffer(ctx, v),
+         ggml_vk_tensor_subbuffer(ctx, kq),
+         ggml_vk_tensor_subbuffer(ctx, mask_t),
+         ggml_vk_tensor_subbuffer(ctx, dst),
+         ggml_vk_tensor_subbuffer(ctx, state_t)},
+        pc, {CEIL_DIV(nq, 8), nkv, 1});
+}
+
 void ggml_vk_gated_delta_net(ggml_backend_vk_context * ctx, vk_context& subctx, ggml_tensor * dst) {
     const ggml_tensor * src_q     = dst->src[0];
     const ggml_tensor * src_k     = dst->src[1];
@@ -13906,6 +13976,11 @@ bool ggml_vk_build_graph(ggml_backend_vk_context * ctx, ggml_cgraph * cgraph, in
 
     case GGML_OP_FLASH_ATTN_EXT:
         ggml_vk_flash_attn(ctx, compute_ctx, src0, src1, src2, src3, node->src[4], node);
+
+        break;
+
+    case GGML_OP_ATTN_PV:
+        ggml_vk_attn_pv(ctx, compute_ctx, node);
 
         break;
 
@@ -17059,6 +17134,69 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 }
                 if (op->src[1]->type == GGML_TYPE_BF16 && op->src[0]->type != GGML_TYPE_BF16 && op->op != GGML_OP_MUL_MAT) {
                     // BF16 in src1 (widened to F32/F16) is only wired up for MUL_MAT
+                    return false;
+                }
+
+                return true;
+            }
+        case GGML_OP_ATTN_PV:
+            {
+                const ggml_tensor * v     = op->src[0];
+                const ggml_tensor * kq    = op->src[1];
+                const ggml_tensor * mask  = op->src[2];
+                const ggml_tensor * state = op->src[3];
+                const ggml_tensor * out   = op->src[4];
+
+                if (device->pipeline_attn_pv[v->type] == nullptr) {
+                    return false;
+                }
+                // shader constants: HSV=256, GQA=8 (16 q heads over 2 kv heads)
+                if (v->ne[0] != 256 || v->ne[2] != 2 || kq->ne[2] != 16) {
+                    return false;
+                }
+                if (kq->type != GGML_TYPE_F32 || op->type != GGML_TYPE_F32) {
+                    return false;
+                }
+                if (kq->ne[0] <= 0 || op->ne[1] != kq->ne[1]) {
+                    return false;
+                }
+
+                const int32_t flags  = ggml_get_op_params_i32(op, 1);
+                const int32_t kv_off = ggml_get_op_params_i32(op, 2);
+                if (kv_off < 0 || kv_off + kq->ne[0] > v->ne[1]) {
+                    return false;
+                }
+                if (op->ne[0] != (int64_t) v->ne[0]*kq->ne[2] + ((flags & (1 << 2)) ? 0 : 2*kq->ne[2])) {
+                    return false;
+                }
+                if (mask && (mask->type != GGML_TYPE_F32 || mask->ne[0] < kv_off + kq->ne[0] || mask->ne[1] != kq->ne[1])) {
+                    return false;
+                }
+                if (state && (state->type != GGML_TYPE_F32 ||
+                              state->ne[0] != (int64_t) v->ne[0]*kq->ne[2] + 2*kq->ne[2] ||
+                              state->ne[1] != kq->ne[1] ||
+                              state->nb[1] % (4*sizeof(float)) != 0)) {
+                    return false;
+                }
+                if (out && (out->type != GGML_TYPE_F32 || out->ne[0] < (int64_t) v->ne[0]*kq->ne[2])) {
+                    return false;
+                }
+
+                const uint32_t unit = attn_pv_unit_bytes(v->type);
+                if (v->nb[0] != ggml_type_size(v->type) || v->nb[1] % unit != 0 || v->nb[2] % unit != 0) {
+                    return false;
+                }
+                if (kq->nb[0] != sizeof(float) || kq->nb[1] % sizeof(float) != 0 || kq->nb[2] % sizeof(float) != 0) {
+                    return false;
+                }
+                if (mask && (mask->nb[0] != sizeof(float) || mask->nb[1] % sizeof(float) != 0)) {
+                    return false;
+                }
+                if (op->nb[1] % (4*sizeof(float)) != 0) {
+                    return false;
+                }
+                if ((uint64_t) kq->nb[2] / sizeof(float) > UINT32_MAX ||
+                    (uint64_t) op->nb[1]  / sizeof(float) > UINT32_MAX) {
                     return false;
                 }
 

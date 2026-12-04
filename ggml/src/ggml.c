@@ -1083,6 +1083,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
 
     "FLASH_ATTN_EXT",
     "FLASH_ATTN_BACK",
+    "ATTN_PV",
     "SSM_CONV",
     "SSM_SCAN",
     "WIN_PART",
@@ -1118,7 +1119,7 @@ static const char * GGML_OP_NAME[GGML_OP_COUNT] = {
     "SLEEP",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "none",
@@ -1198,6 +1199,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
 
     "flash_attn_ext(x)",
     "flash_attn_back(x)",
+    "attn_pv(v, kq, mask)",
     "ssm_conv(x)",
     "ssm_scan(x)",
     "win_part(x)",
@@ -1233,7 +1235,7 @@ static const char * GGML_OP_SYMBOL[GGML_OP_COUNT] = {
     "sleep(x)",
 };
 
-static_assert(GGML_OP_COUNT == 100, "GGML_OP_COUNT != 100");
+static_assert(GGML_OP_COUNT == 101, "GGML_OP_COUNT != 101");
 
 static_assert(GGML_OP_POOL_COUNT == 2, "GGML_OP_POOL_COUNT != 2");
 
@@ -5524,6 +5526,100 @@ void ggml_flash_attn_ext_add_sinks(
     GGML_ASSERT(sinks->type == GGML_TYPE_F32);
 
     a->src[4] = sinks;
+}
+
+// ggml_attn_pv
+
+static struct ggml_tensor * ggml_attn_pv_impl(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * out,
+        int64_t               q_offset,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * kq,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * state,
+        int64_t               kv_off,
+        bool                  normalize,
+        float                 scale) {
+    GGML_ASSERT(v   != NULL);
+    GGML_ASSERT(kq  != NULL);
+
+    GGML_ASSERT(v->type == GGML_TYPE_F32 || v->type == GGML_TYPE_F16 || ggml_is_quantized(v->type));
+    GGML_ASSERT(kq->type == GGML_TYPE_F32);
+    GGML_ASSERT(mask == NULL || mask->type == GGML_TYPE_F32);
+    GGML_ASSERT(state == NULL || state->type == GGML_TYPE_F32);
+
+    const int64_t hsv  = v->ne[0];
+    const int64_t nkv  = v->ne[2];
+    const int64_t nq   = kq->ne[1];
+    const int64_t nh   = kq->ne[2];
+    const int64_t ckv  = kq->ne[0];
+
+    GGML_ASSERT(ckv > 0 && ckv <= v->ne[1]);
+    GGML_ASSERT(kv_off >= 0 && kv_off + ckv <= v->ne[1]);
+    GGML_ASSERT(nkv > 0 && nh % nkv == 0);
+    GGML_ASSERT(v->nb[0] == ggml_type_size(v->type));
+    GGML_ASSERT(mask == NULL || (mask->ne[0] >= kv_off + ckv && mask->ne[1] == nq));
+    GGML_ASSERT(state == NULL || (state->ne[0] == hsv*nh + 2*nh && state->ne[1] == nq));
+
+    // dst: [n_embd_v*n_head, n_q], row = head*n_embd_v + d, matching the attention output layout.
+    // an unnormalized result also carries the running max and denominator: 2*nh extra rows.
+    // when `out` is given the dst is the q-slice [out->ne[0], nq] of out that starts at q_offset.
+    struct ggml_tensor * result = out == NULL
+        ? ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hsv*nh + (normalize ? 0 : 2*nh), nq)
+        : ggml_view_2d(ctx, out, out->ne[0], nq, out->nb[1], q_offset*out->nb[1]);
+
+    GGML_ASSERT(result->ne[0] == hsv*nh + (normalize ? 0 : 2*nh));
+
+    int32_t flags = 0;
+    if (mask)      flags |= 1 << 0;
+    if (state)     flags |= 1 << 1;
+    if (normalize) flags |= 1 << 2;
+
+    ggml_set_op_params_f32(result, 0, scale);
+    ggml_set_op_params_i32(result, 1, flags);
+    ggml_set_op_params_i32(result, 2, (int32_t) kv_off);
+
+    result->op     = GGML_OP_ATTN_PV;
+    result->src[0] = v;
+    result->src[1] = kq;
+    result->src[2] = mask;
+    result->src[3] = state;
+    // a plain dst (or the state tensor) is kept in the graph through this dependency. it is
+    // ignored by the kernels, but it keeps the view target allocated for the dst view.
+    result->src[4] = out;
+
+    return result;
+}
+
+struct ggml_tensor * ggml_attn_pv(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * kq,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * state,
+        int64_t               kv_off,
+        bool                  normalize,
+        float                 scale) {
+    return ggml_attn_pv_impl(ctx, NULL, 0, v, kq, mask, state, kv_off, normalize, scale);
+}
+
+struct ggml_tensor * ggml_attn_pv_out(
+        struct ggml_context * ctx,
+        struct ggml_tensor  * out,
+        int64_t               q_offset,
+        struct ggml_tensor  * v,
+        struct ggml_tensor  * kq,
+        struct ggml_tensor  * mask,
+        struct ggml_tensor  * state,
+        int64_t               kv_off,
+        bool                  normalize,
+        float                 scale) {
+    GGML_ASSERT(out != NULL);
+    GGML_ASSERT(q_offset >= 0 && q_offset + kq->ne[1] <= out->ne[1]);
+    GGML_ASSERT(out->type == GGML_TYPE_F32 && out->nb[0] == sizeof(float));
+
+    return ggml_attn_pv_impl(ctx, out, q_offset, v, kq, mask, state, kv_off, normalize, scale);
 }
 
 // ggml_flash_attn_back

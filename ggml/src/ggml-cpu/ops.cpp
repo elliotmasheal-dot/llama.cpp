@@ -9601,6 +9601,151 @@ void ggml_compute_forward_flash_attn_ext(
     }
 }
 
+// ggml_compute_forward_attn_pv
+//
+// Fused softmax + attention weighted sum over a quantized V cache. The KQ scores are
+// materialized by the caller; this op applies the scale and the additive mask, runs the
+// softmax per (q, head) row, and accumulates p * dequant(V) without ever materializing a
+// float V row larger than one cache row.
+
+void ggml_compute_forward_attn_pv(
+        const ggml_compute_params * params,
+        ggml_tensor * dst) {
+
+    const ggml_tensor * v     = dst->src[0];
+    const ggml_tensor * kq    = dst->src[1];
+    const ggml_tensor * mask  = dst->src[2];
+    const ggml_tensor * state = dst->src[3];
+
+    const int64_t hsv  = v->ne[0];
+    const int64_t nkv  = v->ne[2];
+    const int64_t nq   = kq->ne[1];
+    const int64_t nh   = kq->ne[2];
+    const int64_t n_kv = kq->ne[0];   // KV rows of this chunk
+    const int64_t gqa  = nh / nkv;
+
+    const int32_t flags = ggml_get_op_params_i32(dst, 1);
+    const int64_t kv_off = ggml_get_op_params_i32(dst, 2);
+    const bool normalize = (flags & (1 << 2)) != 0;
+
+    GGML_ASSERT(((flags & (1 << 0)) != 0) == (mask  != nullptr));
+    GGML_ASSERT(((flags & (1 << 1)) != 0) == (state != nullptr));
+    GGML_ASSERT(dst->ne[0] == hsv*nh + (normalize ? 0 : 2*nh));
+    GGML_ASSERT(dst->ne[1] == nq);
+    GGML_ASSERT(dst->nb[0] == sizeof(float));
+
+    float scale = 1.0f;
+    memcpy(&scale, dst->op_params, sizeof(float));
+
+    const float * kq_data = (const float *) kq->data;
+    const int64_t kq_nb1 = kq->nb[1] / sizeof(float);
+    const int64_t kq_nb2 = kq->nb[2] / sizeof(float);
+
+    const float * mask_data = mask ? (const float *) mask->data : nullptr;
+    const int64_t mask_nb1 = mask ? (int64_t)(mask->nb[1] / sizeof(float)) : 0;
+
+    const int64_t ith = params->ith;
+    const int64_t nth = params->nth;
+
+    GGML_ASSERT(params->wsize >= (size_t)(n_kv + hsv) * sizeof(float) * nth);
+    float * p    = (float *) params->wdata + ith*(n_kv + hsv);
+    float * vrow = p + n_kv;
+
+    const ggml_to_float_t v_to_float = ggml_get_type_traits(v->type)->to_float;
+    GGML_ASSERT(v->type == GGML_TYPE_F32 || v_to_float != nullptr);
+
+    const int64_t n_state_rows = hsv*nh;
+    const int64_t state_nb1 = state ? (int64_t)(state->nb[1] / sizeof(float)) : 0;
+    const float * state_data = state ? (const float *) state->data : nullptr;
+    float * dst_data = (float *) dst->data;
+    const int64_t dst_nb1 = dst->nb[1] / sizeof(float);
+
+    const int64_t n_rows = nq*nh;
+
+    for (int64_t ir = ith; ir < n_rows; ir += nth) {
+        const int64_t iq = ir / nh;
+        const int64_t ih = ir % nh;
+
+        // this thread's rows are (q=iq, head=ih); its slice of the dst starts here
+        float * out_row = dst_data + iq*dst_nb1 + ih*hsv;
+
+        // running state of the previous chunk
+        float m = -INFINITY;
+        float l = 0.0f;
+        if (state_data) {
+            const float * st = state_data + iq*state_nb1;
+            m = st[n_state_rows + ih];
+            l = st[n_state_rows + nh + ih];
+            memcpy(out_row, st + ih*hsv, hsv*sizeof(float));
+        } else {
+            ggml_vec_set_f32(hsv, out_row, 0.0f);
+        }
+
+        // row max over this chunk of s = kq*scale + mask
+        float m_chunk = -INFINITY;
+        {
+            const float * kq_row = kq_data + iq*kq_nb1 + ih*kq_nb2;
+            const float * mask_row = mask_data ? mask_data + iq*mask_nb1 + kv_off : nullptr;
+            for (int64_t k = 0; k < n_kv; ++k) {
+                float s = kq_row[k]*scale;
+                if (mask_row) {
+                    s += mask_row[k];
+                }
+                p[k] = s;
+                m_chunk = MAX(m_chunk, s);
+            }
+        }
+
+        // same visibility threshold as the kernels: a chunk whose best entry is below
+        // -1e29 contributes nothing and keeps the running state
+        const float m_new = MAX(m, m_chunk);
+        float m_eff = m;
+        float l_new = l;
+        if (m_new > -1.0e29f) {
+            const float ms = (m > -1.0e29f) ? expf(m - m_new) : 0.0f;
+            if (ms != 1.0f) {
+                ggml_vec_scale_f32(hsv, out_row, ms);
+            }
+
+            float sum = 0.0f;
+            for (int64_t k = 0; k < n_kv; ++k) {
+                p[k] = expf(p[k] - m_new);
+                sum += p[k];
+            }
+            l_new = l*ms + sum;
+            m_eff = m_new;
+        } else {
+            // the entire chunk is masked out
+            memset(p, 0, n_kv*sizeof(float));
+            l_new = 0.0f;
+        }
+
+        const int64_t iv = ih / gqa;
+        for (int64_t k = 0; k < n_kv; ++k) {
+            if (p[k] == 0.0f) {
+                continue;
+            }
+            const char * v_data = (const char *) v->data + (kv_off + k)*v->nb[1] + iv*v->nb[2];
+            if (v->type == GGML_TYPE_F32) {
+                ggml_vec_mad_f32(hsv, out_row, (const float *) v_data, p[k]);
+            } else {
+                v_to_float(v_data, vrow, hsv);
+                ggml_vec_mad_f32(hsv, out_row, vrow, p[k]);
+            }
+        }
+
+        if (normalize) {
+            if (l_new > 0.0f) {
+                ggml_vec_scale_f32(hsv, out_row, 1.0f/l_new);
+            }
+        } else {
+            // store the partial sum (already in out_row) and the running softmax state
+            dst_data[iq*dst_nb1 + n_state_rows + ih]      = m_eff;
+            dst_data[iq*dst_nb1 + n_state_rows + nh + ih] = l_new;
+        }
+    }
+}
+
 // ggml_compute_forward_flash_attn_back
 
 static void ggml_compute_forward_flash_attn_back_f32(

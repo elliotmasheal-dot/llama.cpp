@@ -1157,6 +1157,14 @@ struct llm_graph_context {
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
 
+    // shared scratch for the fused prefill attention output [n_embd_v*n_head, n_tokens].
+    // every layer's q-blocks write their slice of it and its output projection reads it before
+    // the next layer writes again. the allocator cannot free a tensor whose lifetime is only
+    // expressed through view writes, so one shared buffer replaces one per layer.
+    // the buffer is only shared between layers that run on the same device.
+    mutable ggml_tensor * attn_pv_out = nullptr;
+    mutable ggml_backend_dev_t attn_pv_out_dev = nullptr;
+
     std::map<llama_seq_id, llama_sampler *> samplers;
 
     const llm_graph_cb & cb_func;

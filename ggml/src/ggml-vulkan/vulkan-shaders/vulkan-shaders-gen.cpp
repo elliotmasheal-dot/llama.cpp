@@ -1083,6 +1083,14 @@ void process_shaders() {
     string_to_spv("dsv4_hc_post_f32", "dsv4_hc_post.comp", {});
     string_to_spv("top_k_mask_f16", "top_k_mask.comp", {{"MASK_TYPE", "uint16_t"}});
     string_to_spv("top_k_mask_f32", "top_k_mask.comp", {{"MASK_TYPE", "uint"}});
+    // fused softmax + P*dequant(V) for the GEMM prefill path, one variant per KV type
+    string_to_spv("attn_pv_q8_0", "attn_pv.comp", {{"VTYPE_Q8_0", "1"}});
+    string_to_spv("attn_pv_q5_1", "attn_pv.comp", {{"VTYPE_Q5_1", "1"}});
+    string_to_spv("attn_pv_q4_0", "attn_pv.comp", {{"VTYPE_Q4_0", "1"}});
+    string_to_spv("attn_pv_q4_1", "attn_pv.comp", {{"VTYPE_Q4_1", "1"}});
+    string_to_spv("attn_pv_q5_0", "attn_pv.comp", {{"VTYPE_Q5_0", "1"}});
+    string_to_spv("attn_pv_f16",  "attn_pv.comp", {{"VTYPE_F16",  "1"}});
+    string_to_spv("attn_pv_f32",  "attn_pv.comp", {{"VTYPE_F32",  "1"}});
     string_to_spv("cumsum_f32", "cumsum.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass1_f32", "cumsum_multipass1.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));
     string_to_spv("cumsum_multipass2_f32", "cumsum_multipass2.comp", merge_maps(base_dict, {{"A_TYPE", "float"}, {"D_TYPE", "float"}}));

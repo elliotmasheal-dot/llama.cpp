@@ -9941,6 +9941,103 @@ struct test_lightning_indexer : public test_case {
     }
 };
 
+// GGML_OP_ATTN_PV
+struct test_attn_pv : public test_case {
+    const int64_t n_kv;
+    const int64_t nq;
+    const int64_t nh;     // must be 16 for the Vulkan kernel
+    const int64_t nkv;    // must be 2
+    const int64_t hsv;    // must be 256
+    const int64_t chunks; // 1: one call over the full KV range
+    const bool mask_on;
+    const ggml_type type_v;
+
+    std::string vars() override {
+        return VARS_TO_STR8(n_kv, nq, nh, nkv, hsv, chunks, mask_on, type_v);
+    }
+
+    double max_nmse_err() override {
+        // a chunked run carries the partial sum through f32 between f16 accumulators, so it
+        // gets one extra f16 rounding per chunk
+        return chunks > 1 ? 1e-4 : 1e-5;
+    }
+
+    // no backward implementation: excluded from grad mode (and from the support probe)
+    bool run_whole_graph() override {
+        return true;
+    }
+
+    test_attn_pv(int64_t n_kv = 256, int64_t nq = 16, int64_t nh = 16, int64_t nkv = 2, int64_t hsv = 256, int64_t chunks = 1, bool mask_on = true, ggml_type type_v = GGML_TYPE_Q8_0)
+        : n_kv(n_kv), nq(nq), nh(nh), nkv(nkv), hsv(hsv), chunks(chunks), mask_on(mask_on), type_v(type_v) {}
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        ggml_tensor * v = ggml_new_tensor_3d(ctx, type_v, hsv, n_kv, nkv);
+        ggml_set_param(v);
+        ggml_set_name(v, "v");
+
+        ggml_tensor * kq = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, n_kv, nq, nh);
+        ggml_set_param(kq);
+        ggml_set_name(kq, "kq");
+
+        ggml_tensor * mask = nullptr;
+        if (mask_on) {
+            mask = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, n_kv, nq);
+            ggml_set_param(mask);
+            ggml_set_name(mask, "mask");
+        }
+
+        if (chunks == 1) {
+            ggml_tensor * out = ggml_attn_pv(ctx, v, kq, mask, nullptr, 0, true, 1.0f/16.0f);
+            ggml_set_name(out, "out");
+            return out;
+        }
+
+        GGML_ASSERT(n_kv >= chunks*16);
+        GGML_ASSERT(n_kv % 16 == 0);
+
+        ggml_tensor * out = ggml_new_tensor_2d(ctx, GGML_TYPE_F32, hsv*nh, nq);
+        ggml_set_name(out, "out_full");
+
+        const int64_t ckv = (n_kv / chunks / 16) * 16;
+        ggml_tensor * state = nullptr;
+        int64_t k0 = 0;
+        for (int64_t c = 0; c < chunks; ++c) {
+            const bool last = c == chunks - 1;
+            const int64_t kc = last ? n_kv - k0 : ckv;
+
+            ggml_tensor * kq_c = ggml_view_3d(ctx, kq, kc, nq, nh, kq->nb[1], kq->nb[2], k0*kq->nb[0]);
+            ggml_tensor * cur;
+            if (last) {
+                cur = ggml_attn_pv_out(ctx, out, 0, v, kq_c, mask, state, k0, true, 1.0f/16.0f);
+            } else {
+                cur = ggml_attn_pv(ctx, v, kq_c, mask, state, k0, false, 1.0f/16.0f);
+            }
+            state = cur;
+            k0 += kc;
+        }
+        ggml_set_name(state, "out");
+        return state;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != NULL; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->name && strcmp(t->name, "mask") == 0) {
+                const int64_t n_kv = t->ne[0];
+                const int64_t nq   = t->ne[1];
+                std::vector<float> data(n_kv*nq);
+                for (int64_t q = 0; q < nq; ++q) {
+                    for (int64_t k = 0; k < n_kv; ++k) {
+                        data[k + q*n_kv] = (k <= (q*7) % n_kv) ? 0.0f : -1e30f;
+                    }
+                }
+                ggml_backend_tensor_set(t, data.data(), 0, data.size()*sizeof(float));
+            } else {
+                init_tensor_uniform(t);
+            }
+        }
+    }
+};
+
 // GGML_OP_TOP_K_MASK
 struct test_top_k_mask : public test_case {
     const ggml_type type;
@@ -13831,6 +13928,26 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
     test_cases.emplace_back(new test_falcon(2));
 #endif
 
+    // attn_pv: fused softmax + P*dequant(V)
+    for (ggml_type type_v : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0, GGML_TYPE_Q4_1, GGML_TYPE_Q5_0}) {
+        test_cases.emplace_back(new test_attn_pv(256, 16, 16, 2, 256, 1, true,  type_v));
+        test_cases.emplace_back(new test_attn_pv(256, 16, 16, 2, 256, 1, false, type_v));
+        test_cases.emplace_back(new test_attn_pv(1000, 5, 16, 2, 256, 1, true, type_v));
+        test_cases.emplace_back(new test_attn_pv(257, 256, 16, 2, 256, 1, true, type_v));
+        test_cases.emplace_back(new test_attn_pv(256, 128, 16, 2, 256, 1, true, type_v));
+        test_cases.emplace_back(new test_attn_pv(4096, 16, 16, 2, 256, 1, true, type_v));
+        test_cases.emplace_back(new test_attn_pv(4096, 128, 16, 2, 256, 1, true, type_v));
+    }
+    // chunked KV range with the running softmax state
+    for (ggml_type type_v : {GGML_TYPE_F32, GGML_TYPE_Q8_0, GGML_TYPE_Q4_0}) {
+        for (int64_t chunks : {2, 3, 4}) {
+            test_cases.emplace_back(new test_attn_pv(1024, 32,  16, 2, 256, chunks, true,  type_v));
+            test_cases.emplace_back(new test_attn_pv(1024, 32,  16, 2, 256, chunks, false, type_v));
+            test_cases.emplace_back(new test_attn_pv(4096, 128, 16, 2, 256, chunks, true,  type_v));
+            test_cases.emplace_back(new test_attn_pv(1024, 16,  16, 2, 256, chunks, true,  type_v));
+        }
+    }
+
     // lightning_indexer
     for (int kv : { 256 }) {
         for (int bs : { 1, 512 }) {
@@ -13846,8 +13963,7 @@ static std::vector<std::unique_ptr<test_case>> make_test_cases_eval() {
 
     for (int kv : { 1, 7, 8, 63, 64, 65 }) {
         for (ggml_type type_K : {GGML_TYPE_F32, GGML_TYPE_F16, GGML_TYPE_BF16, GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_0, GGML_TYPE_Q4_1, GGML_TYPE_Q4_0}) {
-            test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));
-        }
+            test_cases.emplace_back(new test_lightning_indexer(128, 64, kv, 32, 4, 1, type_K));        }
     }
 
     return test_cases;

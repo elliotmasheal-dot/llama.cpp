@@ -1,0 +1,375 @@
+#version 450
+
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// Fused softmax + attention weighted sum for the GEMM prefill path.
+//
+// One workgroup handles BQ=8 query rows for one KV head, all GQA q-heads that share it,
+// and the full V row (HSV = 256). The KQ scores and the additive mask are read from
+// global memory; V stays in its quantized KV-cache format and is dequantized one
+// 32-element unit at a time into shared memory. The output is written directly in the
+// [HSV*n_head, n_q] layout used by the attention output projection, so the permute/cont
+// of each q-block and the softmax/score output tensor do not exist.
+//
+// The KV range is processed in chunks: a chunk's softmax is combined with the state of
+// the previous chunk (running max, running denominator and the unnormalized partial sum,
+// stored as 2*n_head extra rows after the output rows). Only the last chunk normalizes;
+// the intermediate chunks write the state back.
+//
+// Each lane owns two softmax rows (lane and lane+32) so one V tile load feeds 64 FMAs,
+// which halves both the LDS traffic and the number of workgroups vs. one row per lane.
+//
+// Shape is specialized for the reference model: HSV=256, GQA=8 (n_head/n_head_kv),
+// 16 q-heads / 2 kv-heads. The graph builder only selects this path for that shape.
+
+#include "types.glsl"
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const uint HSV    = 256u;
+const uint DGRP   = HSV / 32u;   // 32-element V units per row
+const uint BQ     = 8u;          // query rows per workgroup
+const uint GQA    = 8u;          // q-heads sharing one kv head
+const uint ROWS   = BQ * GQA;    // softmax rows per workgroup (64)
+const uint BC     = 16u;         // KV positions per tile
+const uint WG     = 256u;
+
+// ---------------------------------------------------------------- V buffers
+// Each variant dequantizes one 32-element V unit straight into the shared vec4 tile:
+// no temporary float array, which would otherwise be lowered to local memory.
+#if defined(VTYPE_Q8_0)
+layout (binding = 0) readonly buffer V { block_q8_0 data[]; } v_buf;
+#define V_UNIT_BYTES 34u
+#define V_UNIT_TO_SHMEM(ib, base) {                                                       \
+    const block_q8_0 b = v_buf.data[ib];                                                  \
+    const float d = float(b.d);                                                           \
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {                                           \
+        vsh[(base) + i] = f16vec4(d*float(b.qs[4*i+0]), d*float(b.qs[4*i+1]),             \
+                                  d*float(b.qs[4*i+2]), d*float(b.qs[4*i+3]));            \
+    } }
+#elif defined(VTYPE_Q5_1)
+layout (binding = 0) readonly buffer V { block_q5_1 data[]; } v_buf;
+#define V_UNIT_BYTES 24u
+#define V_UNIT_TO_SHMEM(ib, base) {                                                       \
+    const block_q5_1 b = v_buf.data[ib];                                                  \
+    const float d = float(b.d);                                                           \
+    const float m = float(b.m);                                                           \
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {                                           \
+        const uint s = 4u*(i&3u);                                                         \
+        const uint q0 = uint(b.qs[s+0]);                                                  \
+        const uint q1 = uint(b.qs[s+1]);                                                  \
+        const uint q2 = uint(b.qs[s+2]);                                                  \
+        const uint q3 = uint(b.qs[s+3]);                                                  \
+        if (i < 4u) {                                                                     \
+            vsh[(base) + i] = f16vec4(                                                    \
+                d*float((q0 & 0xF) | (((b.qh >> (s+0)) & 1u) << 4)) + m,                  \
+                d*float((q1 & 0xF) | (((b.qh >> (s+1)) & 1u) << 4)) + m,                  \
+                d*float((q2 & 0xF) | (((b.qh >> (s+2)) & 1u) << 4)) + m,                  \
+                d*float((q3 & 0xF) | (((b.qh >> (s+3)) & 1u) << 4)) + m);                 \
+        } else {                                                                          \
+            vsh[(base) + i] = f16vec4(                                                    \
+                d*float((q0 >> 4) | (((b.qh >> (s+16)) & 1u) << 4)) + m,                  \
+                d*float((q1 >> 4) | (((b.qh >> (s+17)) & 1u) << 4)) + m,                  \
+                d*float((q2 >> 4) | (((b.qh >> (s+18)) & 1u) << 4)) + m,                  \
+                d*float((q3 >> 4) | (((b.qh >> (s+19)) & 1u) << 4)) + m);                 \
+        }                                                                                 \
+    } }
+#elif defined(VTYPE_Q4_0)
+layout (binding = 0) readonly buffer V { block_q4_0 data[]; } v_buf;
+#define V_UNIT_BYTES 18u
+#define V_UNIT_TO_SHMEM(ib, base) {                                                       \
+    const block_q4_0 b = v_buf.data[ib];                                                  \
+    const float d = float(b.d);                                                           \
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {                                           \
+        const uint q0 = uint(b.qs[4*(i&3u)+0]);                                           \
+        const uint q1 = uint(b.qs[4*(i&3u)+1]);                                           \
+        const uint q2 = uint(b.qs[4*(i&3u)+2]);                                           \
+        const uint q3 = uint(b.qs[4*(i&3u)+3]);                                           \
+        vsh[(base) + i] = (i < 4u)                                                        \
+            ? f16vec4(d*(float(q0 & 0xF)-8.0), d*(float(q1 & 0xF)-8.0),                   \
+                      d*(float(q2 & 0xF)-8.0), d*(float(q3 & 0xF)-8.0))                   \
+            : f16vec4(d*(float(q0 >> 4)-8.0), d*(float(q1 >> 4)-8.0),                     \
+                      d*(float(q2 >> 4)-8.0), d*(float(q3 >> 4)-8.0));                    \
+    } }
+#elif defined(VTYPE_Q4_1)
+layout (binding = 0) readonly buffer V { block_q4_1 data[]; } v_buf;
+#define V_UNIT_BYTES 20u
+#define V_UNIT_TO_SHMEM(ib, base) {                                                       \
+    const block_q4_1 b = v_buf.data[ib];                                                  \
+    const float d = float(b.d);                                                           \
+    const float m = float(b.m);                                                           \
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {                                           \
+        const uint q0 = uint(b.qs[4*(i&3u)+0]);                                           \
+        const uint q1 = uint(b.qs[4*(i&3u)+1]);                                           \
+        const uint q2 = uint(b.qs[4*(i&3u)+2]);                                           \
+        const uint q3 = uint(b.qs[4*(i&3u)+3]);                                           \
+        vsh[(base) + i] = (i < 4u)                                                        \
+            ? f16vec4(d*float(q0 & 0xF)+m, d*float(q1 & 0xF)+m,                           \
+                      d*float(q2 & 0xF)+m, d*float(q3 & 0xF)+m)                           \
+            : f16vec4(d*float(q0 >> 4)+m,  d*float(q1 >> 4)+m,                            \
+                      d*float(q2 >> 4)+m,  d*float(q3 >> 4)+m);                           \
+    } }
+#elif defined(VTYPE_Q5_0)
+layout (binding = 0) readonly buffer V { block_q5_0 data[]; } v_buf;
+#define V_UNIT_BYTES 22u
+#define V_UNIT_TO_SHMEM(ib, base) {                                                       \
+    const block_q5_0 b = v_buf.data[ib];                                                  \
+    const float d = float(b.d);                                                           \
+    const uint qh = uint(b.qh[0]) | (uint(b.qh[1]) << 16);                                \
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {                                           \
+        const uint s = 4u*(i&3u);                                                         \
+        const uint q0 = uint(b.qs[s+0]);                                                  \
+        const uint q1 = uint(b.qs[s+1]);                                                  \
+        const uint q2 = uint(b.qs[s+2]);                                                  \
+        const uint q3 = uint(b.qs[s+3]);                                                  \
+        if (i < 4u) {                                                                     \
+            vsh[(base) + i] = f16vec4(                                                    \
+                d*(float((q0 & 0xF) | (((qh >> (s+0)) & 1u) << 4)) - 16.0),               \
+                d*(float((q1 & 0xF) | (((qh >> (s+1)) & 1u) << 4)) - 16.0),               \
+                d*(float((q2 & 0xF) | (((qh >> (s+2)) & 1u) << 4)) - 16.0),               \
+                d*(float((q3 & 0xF) | (((qh >> (s+3)) & 1u) << 4)) - 16.0));              \
+        } else {                                                                          \
+            vsh[(base) + i] = f16vec4(                                                    \
+                d*(float((q0 >> 4) | (((qh >> (s+16)) & 1u) << 4)) - 16.0),               \
+                d*(float((q1 >> 4) | (((qh >> (s+17)) & 1u) << 4)) - 16.0),               \
+                d*(float((q2 >> 4) | (((qh >> (s+18)) & 1u) << 4)) - 16.0),               \
+                d*(float((q3 >> 4) | (((qh >> (s+19)) & 1u) << 4)) - 16.0));              \
+        }                                                                                 \
+    } }
+#elif defined(VTYPE_F16)
+layout (binding = 0) readonly buffer V { float16_t data[]; } v_buf;
+#define V_UNIT_BYTES 64u
+#define V_UNIT_TO_SHMEM(ib, base) {                                                       \
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {                                           \
+        vsh[(base) + i] = f16vec4(float(v_buf.data[(ib)*32u + 4u*i+0]),                   \
+                                  float(v_buf.data[(ib)*32u + 4u*i+1]),                   \
+                                  float(v_buf.data[(ib)*32u + 4u*i+2]),                   \
+                                  float(v_buf.data[(ib)*32u + 4u*i+3]));                  \
+    } }
+#elif defined(VTYPE_F32)
+layout (binding = 0) readonly buffer V { float data[]; } v_buf;
+#define V_UNIT_BYTES 128u
+#define V_UNIT_TO_SHMEM(ib, base) {                                                       \
+    [[unroll]] for (uint i = 0u; i < 8u; ++i) {                                           \
+        vsh[(base) + i] = f16vec4(v_buf.data[(ib)*32u + 4u*i+0],                          \
+                                  v_buf.data[(ib)*32u + 4u*i+1],                          \
+                                  v_buf.data[(ib)*32u + 4u*i+2],                          \
+                                  v_buf.data[(ib)*32u + 4u*i+3]);                         \
+    } }
+#else
+#error "attn_pv: no V type selected"
+#endif
+
+// ---------------------------------------------------------------- scores / mask / out
+layout (binding = 1) readonly buffer KQ    { float data[]; } kq_buf;
+layout (binding = 2) readonly buffer MASK  { float data[]; } mask_buf;
+layout (binding = 3) buffer       OUT     { vec4  data[]; } out_buf;
+// partial state of the previous chunk (unnormalized sum, running max, denominator)
+layout (binding = 4) readonly buffer STATE { float data[]; } state_buf;
+
+layout (push_constant) uniform parameter {
+    uint  n_kv;         // KV rows of this chunk
+    uint  kv_off;       // first KV row of this chunk in v and mask
+    uint  nq;
+    uint  nh;
+    uint  nkv;
+    uint  v_k_stride;   // V units per KV row
+    uint  v_h_stride;   // V units per kv head
+    uint  kq_nb1;       // elements per query row
+    uint  kq_nb2;       // elements per q head
+    uint  mask_nb1;     // elements per query row
+    uint  out_nb1;      // elements per query row
+    uint  state_nb1;    // elements per query row of the state tensor
+    uint  flags;        // 1: mask, 2: prev state, 4: normalize
+    float scale;
+} p;
+
+const uint FLAG_MASK      = 1u;
+const uint FLAG_STATE     = 2u;
+const uint FLAG_NORMALIZE = 4u;
+
+shared f16vec4 vsh[BC * HSV / 4];   // dequantized V tile (f16 halves the LDS footprint)
+shared float psh[BC * ROWS];        // scores, then exp(s - m)
+shared float msh[ROWS];
+shared float lsh[ROWS];
+shared float msc[ROWS];             // exp(m_old - m_new) for this tile
+
+const float NEG_BIG = -3.0e38;
+
+void main() {
+    const uint tid = gl_LocalInvocationIndex;
+    // dgi is the slowest index so that every warp works on one 32-element V unit: the
+    // V tile reads become a warp broadcast and the P reads cover consecutive rows,
+    // avoiding the 8-way LDS bank conflict of the dgi-fastest layout.
+    const uint dgi  = tid >> 5;             // one warp per 32-element V unit
+    const uint lane = tid & 31u;            // two softmax rows per lane
+    const uint r0   = lane;
+    const uint r1   = lane + 32u;
+
+    const uint qt   = gl_WorkGroupID.x;      // query tile
+    const uint hk   = gl_WorkGroupID.y;      // kv head
+    const uint qb0  = qt * BQ;
+
+    const bool has_state = (p.flags & FLAG_STATE) != 0u;
+    const bool normalize = (p.flags & FLAG_NORMALIZE) != 0u;
+
+    // this thread's two (q, head) rows
+    const uint qg0 = qb0 + r0 / GQA;
+    const uint qg1 = qb0 + r1 / GQA;
+    const uint hg0 = hk * GQA + r0 % GQA;
+    const uint hg1 = hk * GQA + r1 % GQA;
+
+    if (tid < ROWS) {
+        const uint qg = qb0 + tid / GQA;
+        if (has_state && qg < p.nq) {
+            const uint hg = hk * GQA + (tid % GQA);
+            const uint sb = qg * p.state_nb1 + HSV * p.nh + hg;
+            msh[tid] = state_buf.data[sb];
+            lsh[tid] = state_buf.data[sb + p.nh];
+        } else {
+            msh[tid] = NEG_BIG;
+            lsh[tid] = 0.0;
+        }
+    }
+    barrier();
+
+    f16vec4 acc0[8];
+    f16vec4 acc1[8];
+    [[unroll]] for (uint j = 0; j < 8u; ++j) {
+        acc0[j] = f16vec4(0.0);
+        acc1[j] = f16vec4(0.0);
+    }
+    if (has_state) {
+        // rows past the end of a short last block are not part of the tensor
+        if (qg0 < p.nq) {
+            const uint o0 = qg0 * p.state_nb1 + hg0 * HSV + dgi * 32u;
+            [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                acc0[j] = f16vec4(state_buf.data[o0 + 4u*j + 0u], state_buf.data[o0 + 4u*j + 1u],
+                                  state_buf.data[o0 + 4u*j + 2u], state_buf.data[o0 + 4u*j + 3u]);
+            }
+        }
+        if (qg1 < p.nq) {
+            const uint o1 = qg1 * p.state_nb1 + hg1 * HSV + dgi * 32u;
+            [[unroll]] for (uint j = 0; j < 8u; ++j) {
+                acc1[j] = f16vec4(state_buf.data[o1 + 4u*j + 0u], state_buf.data[o1 + 4u*j + 1u],
+                                  state_buf.data[o1 + 4u*j + 2u], state_buf.data[o1 + 4u*j + 3u]);
+            }
+        }
+    }
+
+    for (uint k0 = 0; k0 < p.n_kv; k0 += BC) {
+        const uint kc = min(BC, p.n_kv - k0);
+
+        barrier();
+
+        // dequantize the V tile: one 32-element unit per thread
+        if (tid < DGRP * kc) {
+            const uint kk = tid / DGRP;
+            const uint dg = tid % DGRP;
+            const uint ib = (p.kv_off + k0 + kk) * p.v_k_stride + hk * p.v_h_stride + dg;
+            const uint base = (kk * DGRP + dg) * 8u;
+            V_UNIT_TO_SHMEM(ib, base);
+        }
+
+        // load the score tile (V across the q x head rows)
+        for (uint idx = tid; idx < kc * ROWS; idx += WG) {
+            const uint kk = idx % kc;
+            const uint r  = idx / kc;
+            const uint qg = min(qb0 + r / GQA, p.nq - 1u);
+            const uint hg = hk * GQA + (r % GQA);
+            float s = kq_buf.data[(k0 + kk) + qg * p.kq_nb1 + hg * p.kq_nb2] * p.scale;
+            if ((p.flags & FLAG_MASK) != 0u) {
+                s += mask_buf.data[(p.kv_off + k0 + kk) + qg * p.mask_nb1];
+            }
+            psh[kk * ROWS + r] = s;
+        }
+        barrier();
+
+        // online softmax state for this tile, one thread per (q, head) row
+        if (tid < ROWS) {
+            float mnew = msh[tid];
+            for (uint kk = 0; kk < kc; ++kk) {
+                mnew = max(mnew, psh[kk * ROWS + tid]);
+            }
+
+            float ms = 0.0;
+            float sum = 0.0;
+            if (mnew > -1.0e29) {
+                ms = (msh[tid] <= -1.0e29) ? 0.0 : exp(msh[tid] - mnew);
+                for (uint kk = 0; kk < kc; ++kk) {
+                    const uint o = kk * ROWS + tid;
+                    const float pv = exp(psh[o] - mnew);
+                    psh[o] = pv;
+                    sum += pv;
+                }
+                msh[tid] = mnew;
+            } else {
+                // entire tile masked: no visible position, keep the running max
+                for (uint kk = 0; kk < kc; ++kk) {
+                    psh[kk * ROWS + tid] = 0.0;
+                }
+            }
+            lsh[tid] = lsh[tid] * ms + sum;
+            msc[tid] = ms;
+        }
+        barrier();
+
+        // accumulate P * V for this thread's 32 d values, two rows at a time
+        const float ms0 = msc[r0];
+        const float ms1 = msc[r1];
+        if (ms0 != 1.0) {
+            [[unroll]] for (uint j = 0; j < 8u; ++j) { acc0[j] *= float16_t(ms0); }
+        }
+        if (ms1 != 1.0) {
+            [[unroll]] for (uint j = 0; j < 8u; ++j) { acc1[j] *= float16_t(ms1); }
+        }
+        const uint vbase = dgi * 8u;
+        for (uint kk = 0; kk < kc; ++kk) {
+            const float pv0 = psh[kk * ROWS + r0];
+            const float pv1 = psh[kk * ROWS + r1];
+            if (pv0 == 0.0 && pv1 == 0.0) {
+                continue;
+            }
+            const uint vb = kk * (HSV / 4u) + vbase;
+            const f16vec4 p0 = f16vec4(float16_t(pv0));
+            const f16vec4 p1 = f16vec4(float16_t(pv1));
+            [[unroll]] for (uint i = 0; i < 8u; ++i) {
+                const f16vec4 vv = vsh[vb + i];
+                acc0[i] = fma(p0, vv, acc0[i]);
+                acc1[i] = fma(p1, vv, acc1[i]);
+            }
+        }
+    }
+
+    // write the [head*HSV + d, q] layout: normalized for the last chunk, otherwise the
+    // partial sum plus the running softmax state for the next chunk
+    const float l0 = lsh[r0];
+    const float l1 = lsh[r1];
+    const float inv0 = normalize ? (l0 > 0.0 ? 1.0 / l0 : 0.0) : 1.0;
+    const float inv1 = normalize ? (l1 > 0.0 ? 1.0 / l1 : 0.0) : 1.0;
+    if (qg0 < p.nq) {
+        const uint ob = qg0 * p.out_nb1 + hg0 * HSV + dgi * 32u;
+        [[unroll]] for (uint i = 0; i < 8u; ++i) {
+            out_buf.data[ob / 4u + i] = vec4(acc0[i]) * inv0;
+        }
+    }
+    if (qg1 < p.nq) {
+        const uint ob = qg1 * p.out_nb1 + hg1 * HSV + dgi * 32u;
+        [[unroll]] for (uint i = 0; i < 8u; ++i) {
+            out_buf.data[ob / 4u + i] = vec4(acc1[i]) * inv1;
+        }
+    }
+
+    if (!normalize && tid < ROWS) {
+        const uint qg = qb0 + tid / GQA;
+        // 4 consecutive heads share one vec4 write; the softmax state rows start at HSV*nh
+        if (qg < p.nq && (tid & 3u) == 0u) {
+            const uint hb = hk * GQA + (tid % GQA);
+            const uint off = (qg * p.out_nb1 + HSV * p.nh + hb) / 4u;
+            out_buf.data[off]               = vec4(msh[tid], msh[tid + 1u], msh[tid + 2u], msh[tid + 3u]);
+            out_buf.data[off + p.nh / 4u]   = vec4(lsh[tid], lsh[tid + 1u], lsh[tid + 2u], lsh[tid + 3u]);
+        }
+    }
+}

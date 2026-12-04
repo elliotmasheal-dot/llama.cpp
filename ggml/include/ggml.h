@@ -399,6 +399,7 @@ extern "C" {
 
         GGML_OP_FLASH_ATTN_EXT,
         GGML_OP_FLASH_ATTN_BACK,
+        GGML_OP_ATTN_PV,
         GGML_OP_SSM_CONV,
         GGML_OP_SSM_SCAN,
         GGML_OP_WIN_PART,
@@ -2282,6 +2283,46 @@ extern "C" {
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);
+
+    // Fused softmax + attention weighted sum over a quantized V cache. Consumes the raw
+    // (pre-softmax) KQ scores and the additive mask, and writes the normalized P·V result
+    // directly in the [n_embd_v*n_head, n_q] layout used by the attention output projection.
+    // This is the "no full float V tensor" path: V stays quantized and is dequantized per
+    // k-tile inside the kernel.
+    //   v:     [n_embd_v, n_kv, n_head_kv, 1], quantized (or f16/f32)
+    //   kq:    [n_kv_chunk, n_q, n_head, 1] f32, raw scores of one KV chunk (no scale/mask)
+    //   mask:  [n_kv, n_q, 1, 1] f32 additive mask of the full KV range, or NULL
+    //   state: [n_embd_v*n_head + 2*n_head, n_q] f32 partial state of the previous chunk,
+    //          or NULL. rows [n_embd_v*n_head, +n_head) hold the running row max, the next
+    //          n_head rows the running denominator, the first n_embd_v*n_head rows the
+    //          unnormalized partial sum.
+    //   kv_off: index of the first KV row of this chunk in v and mask
+    //   normalize: divide by the softmax denominator (only the last chunk should)
+    // dst:     [n_embd_v*n_head, n_q] f32, row = head*n_embd_v + d
+    GGML_API struct ggml_tensor * ggml_attn_pv(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * kq,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * state,
+            int64_t               kv_off,
+            bool                  normalize,
+            float                 scale);
+
+    // Like ggml_attn_pv, but writes the result as the q-slice [out->ne[0], kq->ne[1]] of
+    // out starting at query row q_offset. This lets the caller assemble the full
+    // [n_embd_v*n_head, n_q] attention output block by block without a concat.
+    GGML_API struct ggml_tensor * ggml_attn_pv_out(
+            struct ggml_context * ctx,
+            struct ggml_tensor  * out,
+            int64_t               q_offset,
+            struct ggml_tensor  * v,
+            struct ggml_tensor  * kq,
+            struct ggml_tensor  * mask,
+            struct ggml_tensor  * state,
+            int64_t               kv_off,
+            bool                  normalize,
+            float                 scale);
 
     // TODO: needs to be adapted to ggml_flash_attn_ext
     GGML_API struct ggml_tensor * ggml_flash_attn_back(

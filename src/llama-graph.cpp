@@ -3202,6 +3202,26 @@ ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
     GGML_ASSERT(nh % nh_kv == 0);
     GGML_ASSERT(q->nb[0] == ggml_element_size(q));
 
+    // Fused softmax + weighted sum: the KQ scores are consumed directly by a kernel that
+    // keeps V quantized and writes the [n_embd_v*n_head, n_q] layout, so the softmax tensor,
+    // the F32 V and V^T copies and the output concat disappear. The KV range is processed in
+    // a fixed number of chunks with a running softmax state, so the only score buffer is one
+    // KV chunk instead of the full [n_kv, qb, n_head] tensor. Measured (30 s cooldowns):
+    // PP +2.5~2.8% at 8192/16384, +10.4% at 32768, ~2x with a tight placement where the
+    // GEMM workspace spills; PPL unchanged (6.7546 vs 6.7585); decode never takes this path.
+    // LLAMA_ATTN_PV=0 disables it; the CPU/vulkan split keeps CPU attention on GEMM.
+    static const bool attn_pv_enabled = getenv("LLAMA_ATTN_PV") ? atoi(getenv("LLAMA_ATTN_PV")) != 0 : true;
+    const bool attn_pv_type_ok =
+        v->type == GGML_TYPE_Q8_0 || v->type == GGML_TYPE_Q5_1 || v->type == GGML_TYPE_Q4_0 ||
+        v->type == GGML_TYPE_Q4_1 || v->type == GGML_TYPE_Q5_0 ||
+        v->type == GGML_TYPE_F16  || v->type == GGML_TYPE_F32;
+    // the fused kernel only exists for Vulkan; a CPU-attention placement keeps the GEMM path
+    const ggml_backend_dev_t attn_dev = model.dev_layer(il);
+    const bool attn_pv_gpu = cparams.offload_kqv && attn_dev != nullptr &&
+        ggml_backend_dev_type(attn_dev) == GGML_BACKEND_DEVICE_TYPE_GPU;
+    const bool use_attn_pv = attn_pv_enabled && attn_pv_type_ok && attn_pv_gpu &&
+        v->ne[0] == 256 && nh == 16 && nh_kv == 2 && v->ne[1] == n_kv;
+
     // position of each query row, as f32 input
     auto inp_pos = std::make_unique<llm_graph_input_pos_f32>();
     inp_pos->pos = ggml_new_tensor_1d(ctx0, GGML_TYPE_F32, n_q);
@@ -3223,25 +3243,43 @@ ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
 
     // V^T for the value matmul: [n_kv, n_embd_head, n_head_kv]
     // note: a quantized tensor cannot be transposed in a matmul, dequantize first
-    ggml_tensor * v_conv = v;
-    if (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_F32) {
-        v_conv = ggml_cpy(ctx0, v, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2]));
-        cb(v_conv, "attn_gemm_v_dequant", il);
+    ggml_tensor * vt = nullptr;
+    if (!use_attn_pv) {
+        ggml_tensor * v_conv = v;
+        if (v->type != GGML_TYPE_F16 && v->type != GGML_TYPE_F32) {
+            v_conv = ggml_cpy(ctx0, v, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, v->ne[0], v->ne[1], v->ne[2]));
+            cb(v_conv, "attn_gemm_v_dequant", il);
+        }
+        vt = ggml_cont(ctx0, ggml_transpose(ctx0, v_conv));
+        cb(vt, "attn_gemm_vt", il);
     }
-    ggml_tensor * vt = ggml_cont(ctx0, ggml_transpose(ctx0, v_conv));
-    cb(vt, "attn_gemm_vt", il);
 
     // split the queries into a fixed number of blocks. the block count decides the graph's node
     // count: with a node count that does not depend on the KV length or the exact ubatch size,
     // ggml-alloc reuses its reservation instead of re-packing the graph on every prompt ubatch
     // (measured: a re-pack costs 15-615 ms per pass and dominates the prefill once it happens).
     static const int64_t max_blocks = getenv("LLAMA_ATTN_GEMM_BLOCKS") ? atoll(getenv("LLAMA_ATTN_GEMM_BLOCKS")) : 16;
+    // the fused path removes the softmax/score tensor, so a wider query block is affordable and
+    // gives its kernel enough workgroups to fill the device.
+    static const int64_t max_blocks_pv = getenv("LLAMA_ATTN_PV_BLOCKS") ? atoll(getenv("LLAMA_ATTN_PV_BLOCKS")) : 8;
+    const int64_t blocks = use_attn_pv ? max_blocks_pv : max_blocks;
+    // the fused path consumes the scores in a fixed number of KV chunks (a running softmax
+    // state carries the partial result between them), so the score buffer is one chunk.
+    // a fixed chunk count keeps the node count independent of n_kv.
+    static const int64_t pv_chunks_max = getenv("LLAMA_ATTN_PV_CHUNKS") ? atoll(getenv("LLAMA_ATTN_PV_CHUNKS")) : 4;
+    int64_t pv_chunks = 1;
+    int64_t pv_ckv    = n_kv;
+    if (use_attn_pv && pv_chunks_max > 1 && n_kv >= pv_chunks_max*16) {
+        pv_chunks = pv_chunks_max;
+        pv_ckv    = (n_kv / pv_chunks / 16) * 16;
+    }
     // hard cap on the score buffer for very long prompts (raising qb here changes the block count,
     // which is fine: such prompts are beyond the reserved KV length anyway)
     static const int64_t score_cap  = getenv("LLAMA_ATTN_GEMM_BUDGET") ? atoll(getenv("LLAMA_ATTN_GEMM_BUDGET")) : (64LL << 20);
-    int64_t qb = (n_q + max_blocks - 1) / max_blocks;
-    if (qb * n_kv * nh > score_cap) {
-        qb = score_cap / std::max<int64_t>(1, n_kv * nh);
+    const int64_t score_kv = use_attn_pv ? pv_ckv : n_kv;
+    int64_t qb = (n_q + blocks - 1) / blocks;
+    if (qb * score_kv * nh > score_cap) {
+        qb = score_cap / std::max<int64_t>(1, score_kv * nh);
     }
     qb = std::max<int64_t>(8, std::min<int64_t>(n_q, qb));
     qb = ((qb + 7)/8)*8;
@@ -3258,6 +3296,23 @@ ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
     }
 
     ggml_tensor * out = nullptr;
+    if (use_attn_pv) {
+        // the whole attention output; every q-block writes its slice, so there is no concat.
+        // one buffer is shared by all layers of the graph (see attn_pv_out): the layers run
+        // sequentially, so only one of these is ever live
+        if (attn_pv_out == nullptr || attn_pv_out_dev != attn_dev ||
+            attn_pv_out->ne[0] != hsk*nh || attn_pv_out->ne[1] < n_q) {
+            attn_pv_out = ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, hsk*nh, n_q);
+            attn_pv_out_dev = attn_dev;
+        }
+        out = attn_pv_out;
+        if (k_conv != k) {
+            // the chunk score matmuls read the dequantized K through views only, which do not
+            // keep the dequant node reachable; add it as a root so it stays in the graph (and
+            // allocated) for as long as the view chunks are in use
+            ggml_build_forward_expand(gf, k_conv);
+        }
+    }
 
     for (int64_t b = 0; b < n_q; b += qb) {
         const int64_t nqb = std::min<int64_t>(qb, n_q - b);
@@ -3282,20 +3337,54 @@ ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
 
         ggml_tensor * q_b = ggml_view_3d(ctx0, q, hsk, nqb, nh, q->nb[1], q->nb[2], b*q->nb[1]);
 
-        ggml_tensor * kq = ggml_mul_mat(ctx0, k_conv, q_b);                  // [n_kv, nqb, nh] f32
-        cb(kq, "attn_gemm_kq", il);
+        if (use_attn_pv) {
+            ggml_tensor * state = nullptr;
+            int64_t k0 = 0;
+            for (int64_t c = 0; c < pv_chunks; ++c) {
+                const bool last = c == pv_chunks - 1;
+                const int64_t kc = last ? n_kv - k0 : pv_ckv;
 
-        kq = ggml_soft_max_ext(ctx0, kq, mask, kq_scale, 0.0f);
-        cb(kq, "attn_gemm_softmax", il);
+                ggml_tensor * k_c = pv_chunks == 1 ? k_conv :
+                    ggml_view_3d(ctx0, k_conv, hsk, kc, nh_kv, k_conv->nb[1], k_conv->nb[2], k0*k_conv->nb[1]);
 
-        ggml_tensor * kqv = ggml_mul_mat(ctx0, vt, kq);                      // [n_embd_head, nqb, nh] f32
-        cb(kqv, "attn_gemm_kqv", il);
+                ggml_tensor * kq = ggml_mul_mat(ctx0, k_c, q_b);             // [kc, nqb, nh] f32
+                cb(kq, "attn_gemm_kq", il);
 
-        kqv = ggml_permute(ctx0, kqv, 0, 2, 1, 3);                           // [n_embd_head, nh, nqb, 1]
-        kqv = ggml_cont_2d(ctx0, kqv, hsk*nh, nqb);                          // [n_embd_head*nh, nqb]
-        cb(kqv, "attn_gemm_kqv_2d", il);
+                ggml_tensor * kqv;
+                if (last) {
+                    // last chunk: normalize and write this q-block's slice of the full output
+                    kqv = ggml_attn_pv_out(ctx0, out, b, v, kq, mask, state, k0, true, kq_scale);
+                    cb(kqv, "attn_gemm_kqv_pv", il);
+                } else {
+                    // intermediate chunk: a plain dst carries the partial sum and the running
+                    // softmax state. as a graph node (not a leaf view) its buffer is allocated
+                    // when the chunk runs and freed by the next one, so the state of all
+                    // q-blocks never has to be resident at once.
+                    kqv = ggml_attn_pv(ctx0, v, kq, mask, state, k0, false, kq_scale);
+                    cb(kqv, "attn_gemm_kqv_state", il);
+                }
+                // the output slice is written through a view, so the writer is a graph root
+                ggml_build_forward_expand(gf, kqv);
 
-        out = out == nullptr ? kqv : ggml_concat(ctx0, out, kqv, 1);
+                state = kqv;
+                k0 += kc;
+            }
+        } else {
+            ggml_tensor * kq = ggml_mul_mat(ctx0, k_conv, q_b);              // [n_kv, nqb, nh] f32
+            cb(kq, "attn_gemm_kq", il);
+
+            kq = ggml_soft_max_ext(ctx0, kq, mask, kq_scale, 0.0f);
+            cb(kq, "attn_gemm_softmax", il);
+
+            ggml_tensor * kqv = ggml_mul_mat(ctx0, vt, kq);                  // [n_embd_head, nqb, nh] f32
+            cb(kqv, "attn_gemm_kqv", il);
+
+            kqv = ggml_permute(ctx0, kqv, 0, 2, 1, 3);                       // [n_embd_head, nh, nqb, 1]
+            kqv = ggml_cont_2d(ctx0, kqv, hsk*nh, nqb);                      // [n_embd_head*nh, nqb]
+            cb(kqv, "attn_gemm_kqv_2d", il);
+
+            out = out == nullptr ? kqv : ggml_concat(ctx0, out, kqv, 1);
+        }
     }
 
     cb(out, "attn_gemm_out", il);

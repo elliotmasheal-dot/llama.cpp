@@ -782,6 +782,25 @@ struct vk_op_lightning_indexer_push_constants {
 
 static_assert(sizeof(vk_op_lightning_indexer_push_constants) <= 128);
 
+struct vk_op_attn_pv_push_constants {
+    uint32_t n_kv;       // KV rows of this chunk
+    uint32_t kv_off;     // first KV row of this chunk in v and mask
+    uint32_t nq;
+    uint32_t nh;
+    uint32_t nkv;
+    uint32_t v_k_stride;
+    uint32_t v_h_stride;
+    uint32_t kq_nb1;
+    uint32_t kq_nb2;
+    uint32_t mask_nb1;
+    uint32_t out_nb1;
+    uint32_t state_nb1;
+    uint32_t flags;      // 1: mask, 2: state, 4: normalize
+    float    scale;
+};
+
+static_assert(sizeof(vk_op_attn_pv_push_constants) <= 128);
+
 struct vk_op_gated_delta_net_push_constants {
     uint32_t H;
     uint32_t n_tokens;
