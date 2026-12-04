@@ -1626,6 +1626,27 @@ static void ggml_compute_forward_mul_mat_id(
     const int n_ids = ids->ne[0]; // n_expert_used
     const int n_as  = ne02;       // n_expert
 
+    // LLAMA_MOE_ID_DUMP=<path>: append the selected expert ids of every small-batch call,
+    // one line per (tensor, call). Measurement aid for the expert-reuse studies.
+    {
+        static int dump_init = 0;
+        static FILE * dump_fp = NULL;
+        if (dump_init == 0) {
+            dump_init = 1;
+            const char * path = getenv("LLAMA_MOE_ID_DUMP");
+            dump_fp = path ? fopen(path, "a") : NULL;
+        }
+        if (dump_fp && params->ith == 0 && ids->ne[1] <= 8) {
+            fprintf(dump_fp, "%s %lld", dst->name, (long long) ids->ne[1]);
+            for (int64_t j = 0; j < ids->ne[1]; j++) {
+                for (int64_t i = 0; i < ids->ne[0]; i++) {
+                    fprintf(dump_fp, " %d", *(const int32_t *) ((const char *) ids->data + j*ids->nb[1] + i*ids->nb[0]));
+                }
+            }
+            fprintf(dump_fp, "\n");
+        }
+    }
+
     void * wdata_cur = params->wdata;
 
     if (src1->type != vec_dot_type) {
@@ -1828,7 +1849,33 @@ static void ggml_compute_forward(struct ggml_compute_params * params, struct ggm
     const int64_t t_op_beg = (g_trace == 1 && params->ith == 0) ? ggml_time_us() : 0;
 
     // extra_buffer op?
+    // GGML_CPU_MOE_TRACE also covers this path: the repacked q4_K/q5_K MoE matmul of the
+    // host-expert layers, which is where decode time goes (see ggml_compute_forward_mul_mat_id:
+    // the plain path below is not reached when the weights are repacked).
+    static bool trace_extra_init = false;
+    static bool trace_extra      = false;
+    if (!trace_extra_init) {
+        trace_extra_init = true;
+        trace_extra      = getenv("GGML_CPU_MOE_TRACE") != NULL;
+    }
+    const int64_t t_extra_beg = (trace_extra && params->ith == 0) ? ggml_time_us() : 0;
     if (ggml_cpu_extra_compute_forward(params, tensor)) {
+        if (trace_extra && params->ith == 0) {
+            static int64_t extra_us[GGML_OP_COUNT] = {0};
+            static int64_t extra_n [GGML_OP_COUNT] = {0};
+            static int64_t extra_calls = 0;
+            extra_us[tensor->op] += ggml_time_us() - t_extra_beg;
+            extra_n [tensor->op]++;
+            if (++extra_calls % 100 == 0) {
+                for (int i = 0; i < GGML_OP_COUNT; i++) {
+                    if (extra_us[i] > 0) {
+                        fprintf(stderr, "[cpu-moe-extra] %-20s calls = %-6lld avg = %.3f ms total = %.1f ms\n",
+                                ggml_op_name((enum ggml_op) i), (long long) extra_n[i],
+                                extra_us[i]/1000.0/(double) extra_n[i], extra_us[i]/1000.0);
+                    }
+                }
+            }
+        }
         return;
     }
 

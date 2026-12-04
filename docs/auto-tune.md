@@ -155,6 +155,17 @@ CPU projector is useless: the model is already close to CPU-bound, and the proje
 memory and thread pool cost ~29% TG. At long context the offloaded projector costs 31–34% TG for
 1.3–1.4x image speed, so the CPU wins.
 
+R20 re-measured the trade-off with the *default user command* at 262144 (BF16 projector, prose
+content, one slot): CPU projector image PP 47.7–48.2 t/s and text TG 21–22; `--mmproj-offload`
+gives image PP 56.3–56.7 (+18%) but text TG **12.6–13.0 (−41%)** — the lost expert layer costs
+more than the doc's Q8_0/high-acceptance rows because the lower-acceptance content makes the
+verify rows a larger share of the round. The automatic CPU choice is right for text-first use;
+pass `--mmproj-offload` only when image latency dominates. **Converting the projector to Q8_0 is
+free** (`llama-quantize mmproj-BF16.gguf mmproj-Q8_0.gguf Q8_0`): at 256K the CPU projector then
+does 55.0–55.9 image t/s (+15% over BF16) with the same text TG (22.2–22.5) and 275 MiB less host
+memory; offloading that Q8 file still collapses (image 9.5, text 14.2 — the 256K fixed footprint
+leaves no room), so keep it on the CPU.
+
 With more than one slot the 2048-token text compute buffer no longer fits beside the placed
 layers at long context; the tuner then creates the context with `n_ubatch = 1024` (256K image
 prefill fails at 1536 and 2048, succeeds at 1024). One slot keeps 2048 because it leaves enough

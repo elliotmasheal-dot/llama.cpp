@@ -118,6 +118,17 @@ struct moe_cache_lru {
         return std::min(n_class - 1, (int) std::log2(crf[key]));
     }
 
+    // the slots of layer il
+    int32_t layer_slots(int32_t il) const {
+        int32_t n = 0;
+        for (int32_t s = 0; s < n_slots; ++s) {
+            if (key_of[s] >= 0 && key_layer(key_of[s]) == il) {
+                n++;
+            }
+        }
+        return n;
+    }
+
     // the CRF of a key, decayed by the time since its last use
     float decayed_crf(int32_t il, int32_t key) const {
         return crf[key]*std::exp2(-(clock[il] - last_use[key])/crf_half_life);
@@ -184,8 +195,13 @@ struct moe_cache_lru {
     // n_cpu(n) of the n misses are left to the CPU and read a zero slot on the device, they are not cached
     // a zero slot is used at most once per token, a miss that does not get one is cached instead
     // returns false if the ids select more distinct experts than there are slots
+    // quota: this layer may hold at most quota slots (n_layer_slots already); with misses allowed on the
+    // CPU the rest of the misses go there instead of filling, so the budget is spread over all layers
+    // instead of being taken by the first layers of the first round (a decode union of ~16-20 experts
+    // per layer would fill a 200-slot pool with the first ~13 layers). INT32_MAX disables it.
     template <typename F>
-    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero, F && n_cpu,
+    bool plan(int32_t il, const int32_t * ids, size_t n_ids, int64_t n_tokens, int32_t n_used, int32_t n_zero,
+            int32_t n_layer_slots, int32_t quota, F && n_cpu,
             std::vector<fill> & fills, std::vector<fill> & cpu, size_t & n_hit) {
         fills.clear();
         cpu.clear();
@@ -224,7 +240,9 @@ struct moe_cache_lru {
 
         // the misses with the lowest CRF are left to the CPU, a miss that keeps being used gains CRF and enters the cache
         // all misses are used at the same clock, so their CRF compare without decay
-        const size_t n_c = std::min(n_cpu(misses.size()), misses.size());
+        // misses beyond the layer quota also stay on the CPU once they can (n_zero covers n_used per token)
+        const size_t n_quota = quota > n_layer_slots ? (size_t) (quota - n_layer_slots) : 0;
+        const size_t n_c = std::min(std::max(n_cpu(misses.size()), misses.size() - std::min(n_quota, misses.size())), misses.size());
         if (n_c > 0) {
             std::sort(misses.begin(), misses.end(), [&](int32_t a, int32_t b) {
                 const float crf_a = crf[make_key(il, a)];
@@ -341,6 +359,7 @@ struct llama_moe_cache::impl {
         size_t host_bytes = 0;
         int32_t n_slots = 0;
         moe_cache_lru lru;
+        uint32_t epoch = 0;               // bumped by every plan that fills or evicts, see layer::map_dev_epoch
     };
 
     struct layer {
@@ -351,6 +370,12 @@ struct llama_moe_cache::impl {
         std::vector<int32_t> cpu_experts;   // experts set in cpu_map
         uint32_t cpu_acc = 0;               // fraction of a miss carried over to the next plan, in 1/65536
         std::vector<ggml_tensor *> experts; // host expert tensors, in the order of the banks
+        // device-resident copy of the slot map for a frozen cache: a host weight would start a new split at
+        // the lookup (and a copy + pipeline synchronize per layer), a device tensor keeps the lookup in the
+        // device split of the attention and the cached experts
+        ggml_tensor * slot_map_dev = nullptr; // I32 [1, n_expert] in device memory
+        bool          map_dev_valid = false;  // slot_map_dev holds the current slot map
+        uint32_t      map_dev_epoch = 0;      // fills/evictions of the group when it was copied, see group::epoch
     };
 
     struct binding {
@@ -473,6 +498,10 @@ struct llama_moe_cache::impl {
             for (const ggml_tensor * t : g.ref) {
                 res += GGML_PAD(t->nb[2]*(n_slots + n_zero + 1), alignment);
             }
+            if (n_zero > 0) {
+                // the device-resident frozen slot maps of the layers
+                res += GGML_PAD((size_t) g.layers.size()*g.ref[0]->ne[2]*sizeof(int32_t), alignment);
+            }
             return res;
         };
 
@@ -531,7 +560,7 @@ struct llama_moe_cache::impl {
                 continue;
             }
             g.lru.init(model.layers.size(), n_expert, g.n_slots);
-            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size());
+            n_tensors[g.id] += g.ref.size()*(1 + g.layers.size()) + (n_zero > 0 ? g.layers.size() : 0); // + frozen slot maps
             n_tensors_host  += g.layers.size()*(n_zero > 0 ? 3 : 1); // slot maps and CPU map
         }
         if (n_tensors_host == 0) {
@@ -588,6 +617,8 @@ struct llama_moe_cache::impl {
                 layer_of[l.slot_map] = { il, false };
                 buf_host_size += GGML_PAD(ggml_nbytes(l.slot_map), alignment_host);
                 if (n_zero > 0) {
+                    l.slot_map_dev = ggml_new_tensor_2d(ctx, GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
+                    ggml_format_name(l.slot_map_dev, "moe_cache.slot_map_dev-%d", il);
                     l.slot_map_cpu = ggml_new_tensor_2d(ctx_host.get(), GGML_TYPE_I32, 1, g.ref[0]->ne[2]);
                     ggml_format_name(l.slot_map_cpu, "moe_cache.slot_map_cpu-%d", il);
                     layer_of[l.slot_map_cpu] = { il, true };
@@ -704,11 +735,11 @@ struct llama_moe_cache::impl {
 
     // the slot map of layer il, if its experts can be read from the cache for n_tokens tokens, nullptr otherwise
     // cpu_part: the graph computes the misses in the CPU map of the layer (see get_cpu_map)
-    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) const {
+    ggml_tensor * get_slot_map(int32_t il, int64_t n_tokens, int64_t n_expert_used, bool cpu_part) {
         if (il < 0 || il >= (int32_t) layers.size() || layers[il].ig < 0) {
             return nullptr;
         }
-        const layer & l = layers[il];
+        layer & l = layers[il];
 
         // only decode ubatches read the cache by default: larger batches use most experts of a layer, gain little, and
         // would evict the experts used in generation; speculative verify batches also churn the CRF clock (see max_batch)
@@ -716,7 +747,40 @@ struct llama_moe_cache::impl {
             return nullptr;
         }
         GGML_ASSERT(!cpu_part || l.slot_map_cpu != nullptr);
+        if (cpu_part && l.slot_map_dev != nullptr && frozen(il)) {
+            // the maps cannot change any more: read the slot map from a device copy, so the lookup does not
+            // start a host-weight split (and a copy job) per layer
+            return freeze_slot_map(il);
+        }
         return cpu_part ? l.slot_map_cpu : l.slot_map;
+    }
+
+    // with cpu_share == 1 every miss is computed on the CPU once the pool is full or the layer holds its
+    // quota: plan() can no longer fill or evict a slot of this layer, so its slot map is frozen
+    bool frozen(int32_t il) const {
+        const group & g = groups[layers[il].ig];
+        const int32_t quota = std::max<int32_t>(1, g.lru.n_slots/(int32_t) std::max<size_t>(1, g.layers.size()));
+        return cpu_share_q == 0x10000 && (g.lru.n_filled == g.lru.n_slots || g.lru.layer_slots(il) >= quota);
+    }
+
+    // the frozen slot map of layer il in device memory, and the CPU map rebuilt from it
+    // the host slot map is authoritative: a plan of another layer may evict a slot of this layer
+    ggml_tensor * freeze_slot_map(int32_t il) {
+        layer & l = layers[il];
+        group & g = groups[l.ig];
+        if (l.map_dev_valid && l.map_dev_epoch == g.epoch) {
+            return l.slot_map_dev;
+        }
+        const int32_t * map = (const int32_t *) l.slot_map->data;
+        const int64_t n_expert = l.slot_map->ne[1];
+        int32_t * cpu_map = (int32_t *) l.cpu_map->data;
+        for (int64_t e = 0; e < n_expert; ++e) {
+            cpu_map[e] = map[e] < g.lru.n_slots ? -1 : (int32_t) e;
+        }
+        ggml_backend_tensor_set(l.slot_map_dev, map, 0, ggml_nbytes(l.slot_map));
+        l.map_dev_valid = true;
+        l.map_dev_epoch = g.epoch;
+        return l.slot_map_dev;
     }
 
     // the experts of layer il computed on the CPU: I32 [1, n_expert] in host memory, e for these experts, -1 for the others
@@ -827,15 +891,32 @@ struct llama_moe_cache::impl {
         }
 
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
-        const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
+        // a layer that holds its quota of the pool leaves every further miss to the CPU, so the budget is spread
+        // over all the layers instead of being taken by the first ones of the first round
+        const int32_t quota = has_cpu
+            ? std::max<int32_t>(1, g.lru.n_slots/(int32_t) std::max<size_t>(1, g.layers.size()))
+            : INT32_MAX;
+        const int32_t layer_slots = has_cpu ? g.lru.layer_slots(il) : 0;
+        const uint32_t share_q = has_cpu && (g.lru.n_filled == g.lru.n_slots || layer_slots >= quota) ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
             const uint64_t acc = (uint64_t) n_miss*share_q + l.cpu_acc;
             l.cpu_acc = acc & 0xffff;
             return (size_t) (acc >> 16);
         };
         size_t n_hit = 0;
-        if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, n_cpu, fills, cpu, n_hit)) {
+        if (!g.lru.plan(il, ids.data(), ids.size(), sel->src[0]->ne[1], n_used, n_zero, layer_slots, quota, n_cpu, fills, cpu, n_hit)) {
             GGML_ABORT("the MoE cache is too small for the experts selected in layer %d", il);
+        }
+        if (getenv("LLAMA_MOE_CACHE_DEBUG")) {
+            static int dbg_n = 0;
+            if (dbg_n++ % 40 < 4) {
+                LLAMA_LOG_INFO("moe_cache dbg: il=%d has_cpu=%d share=%u layers_slots=%d quota=%d filled=%d/%d hit=%zu fills=%zu cpu=%zu\n",
+                        il, (int) has_cpu, share_q, layer_slots, quota, g.lru.n_filled, g.lru.n_slots, n_hit, fills.size(), cpu.size());
+            }
+        }
+        if (!fills.empty()) {
+            // a fill may evict a slot of another layer: its frozen device map must be rebuilt
+            g.epoch++;
         }
         if (has_cpu) {
             int32_t * cpu_map = (int32_t *) l.cpu_map->data;

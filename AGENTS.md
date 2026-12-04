@@ -52,7 +52,9 @@ Useful flags for measurement and debugging (all env-gated, zero overhead when un
 - `scripts/bench/real_task_bench.py` — TG + acceptance on downloaded real corpora (prose, Python/Rust code, technical docs, Chinese) instead of the repetitive benchmark prompt; use it before claiming a real-task speedup
 - `LLAMA_EXPERT_TRACE=1` — expert upload/copy stats in `sched_copy_experts`
 - `GGML_SCHED_TRACE=1` (+`L2`) — per-graph scheduler sync/copy/submit timings, per-copy tensor detail
-- `GGML_CPU_PERF_LOGGER=1`, `GGML_CPU_MOE_TRACE=1`, `GGML_VK_PERF_LOGGER=1` — per-op CPU/Vulkan timings
+- `GGML_CPU_PERF_LOGGER=1`, `GGML_CPU_MOE_TRACE=1`, `GGML_VK_PERF_LOGGER=1` — per-op CPU/Vulkan timings (`GGML_CPU_MOE_TRACE` also covers the repacked MoE path: `[cpu-moe-extra]`, so the host-expert matmul is visible)
+- `LLAMA_MOE_ID_DUMP=<file>` — appends the selected expert ids of every small-batch (≤8 tokens) CPU MoE call, one line per tensor/call; for expert-reuse and MoE-cache studies (plan R20)
+- `LLAMA_MOE_CACHE_WITH_MTP=1` — keeps the MoE cache with MTP; measured negative even with the frozen-map/CPU-share path (plan §4, R20)
 
 ## Architecture
 
