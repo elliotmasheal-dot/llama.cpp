@@ -1255,6 +1255,17 @@ void common_fit_apply(common_params & params, llama_model_params & mparams, llam
     auto cparams_dft = common_context_params_to_llama(params_dft);
     if (spec_mtp) {
         cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+
+        // measure the same windowed draft KV that common_speculative_init_result creates
+        int64_t win = params.speculative.draft.n_ctx_window;
+        if (win <= 0) {
+            if (const char * env = getenv("LLAMA_SPEC_DRAFT_CTX_WINDOW")) {
+                win = atoll(env);
+            }
+        }
+        if (win > 0 && (cparams_dft.n_ctx == 0 || (uint64_t) win < cparams_dft.n_ctx)) {
+            cparams_dft.n_ctx = (uint32_t) win;
+        }
     }
     cparams_dft.n_rs_seq = 0;
 

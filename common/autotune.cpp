@@ -339,12 +339,14 @@ struct autotune_mtp_cost {
     double   indexer_share    = 0.0;
     double   allowed_layers   = 0.0;
     bool     kv_host_visible  = false;
+    bool     verify_limited   = false; // the target verify compute is O(ctx) and competes for the device
     bool     fits             = true;
 };
 
 static autotune_mtp_cost autotune_eval_mtp(
         const common_autotune_model_info & info,
         uint32_t n_ctx,
+        uint32_t n_ctx_target,
         uint32_t n_streams,
         size_t dev_total,
         ggml_type kv_type,
@@ -373,10 +375,31 @@ static autotune_mtp_cost autotune_eval_mtp(
     // the conservative default is off. A forced --spec-type draft-mtp still works where it fits.
     c.kv_host_visible = dev_total > 0 && kv > dev_total / 4;
 
+    // QSA target verify compute: with the main KV device-local, the per-token selection and
+    // pool buffers are O(n_ctx) and every extra verify row pays them. On the reference 8 GiB
+    // device that leaves enough room for MTP up to ~128K; past that the verify compute
+    // displaces target experts (measured 256K: 2176 -> 3276 MiB, TG 15.4 -> 11.7) and
+    // speculation loses. When the main KV is host-visible the verify buffers are host too,
+    // so the cap does not apply (1M is the regime where the windowed MTP wins).
+    if (dev_total > 0) {
+        const uint64_t kv_main = autotune_kv_bytes(info, kv_type, n_ctx_target);
+        const bool kv_main_device = kv_main <= dev_total / 4;
+        // one 4K-token block of slack keeps the measured-good 128K point inside
+        const uint64_t cap_idx  = dev_total / MiB * 16 + 4096; // QSA: ~131K on the reference device
+        const uint64_t cap_attn = dev_total / MiB * 32 + 4096; // dense attention: ~262K
+        if (info.indexer_layers > 0) {
+            // the sparse selection buffers are host-side when the main KV is host-visible
+            c.verify_limited = kv_main_device && n_ctx_target > cap_idx;
+        } else {
+            // a dense [n_kv, n_outputs] verify mask is device-local and O(ctx)
+            c.verify_limited = n_ctx_target > cap_attn;
+        }
+    }
+
     const double expert_layer = (double) info.expert_layer_bytes;
     if (expert_layer <= 0.0) {
         // no routed experts (or unknown layout): no displacement model, keep the previous rule
-        c.fits = !c.kv_host_visible;
+        c.fits = !c.kv_host_visible && !c.verify_limited;
         return c;
     }
     c.displaced_layers = (double) c.draft_bytes / expert_layer;
@@ -391,7 +414,7 @@ static autotune_mtp_cost autotune_eval_mtp(
 
     c.allowed_layers = std::max(1.0,
             (AUTOTUNE_MTP_MIN_GAIN / AUTOTUNE_MTP_LAYER_GAIN) * (1.0 - c.indexer_share));
-    c.fits = !c.kv_host_visible && c.displaced_layers <= c.allowed_layers;
+    c.fits = !c.kv_host_visible && !c.verify_limited && c.displaced_layers <= c.allowed_layers;
 
     return c;
 }
@@ -522,21 +545,30 @@ void common_autotune_apply(common_params & params, llama_example ex) {
                 ? autotune_draft_ubatch(n_max, n_streams)
                 : (uint32_t) std::max(1, params.n_ubatch));
 
-        const autotune_mtp_cost cost = autotune_eval_mtp(info, n_ctx, n_streams, dev_total,
+        // the draft only predicts the next few tokens: cap its KV to a recent window instead
+        // of mirroring the whole target context. this is what keeps MTP affordable at 1M.
+        int32_t win = params.speculative.draft.n_ctx_window;
+        if (win <= 0 && n_ctx > 8192) {
+            win = 8192;
+        }
+        const uint32_t n_ctx_draft = win > 0 && (uint32_t) win < n_ctx ? (uint32_t) win : n_ctx;
+
+        const autotune_mtp_cost cost = autotune_eval_mtp(info, n_ctx_draft, n_ctx, n_streams, dev_total,
                 params.cache_type_k, ub_draft, head_bytes);
 
-        LOG_INF("%s: MTP cost model: draft %.0f MiB (KV %.0f + indexer KV %.0f + reserve %.0f + "
+        LOG_INF("%s: MTP cost model: draft %.0f MiB (KV %.0f at window %u + indexer KV %.0f + reserve %.0f + "
                 "head %.0f + NextN weights %.0f), displaces %.1f expert layers (%.0f MiB each), "
-                "indexer share %.2f, allowed %.1f, draft KV %s\n", __func__,
+                "indexer share %.2f, allowed %.1f, draft KV %s, verify %s\n", __func__,
                 cost.draft_bytes / (double) MiB,
-                info.mtp_tok_elems * 2.0 * n_ctx * n_streams / (double) MiB,
-                info.mtp_indexer_tok_elems * 2.0 * n_ctx * n_streams / (double) MiB,
+                info.mtp_tok_elems * 2.0 * n_ctx_draft * n_streams / (double) MiB, n_ctx_draft,
+                info.mtp_indexer_tok_elems * 2.0 * n_ctx_draft * n_streams / (double) MiB,
                 cost.reserve_bytes / (double) MiB,
                 head_bytes / (double) MiB,
                 info.mtp_bytes / (double) MiB,
                 cost.displaced_layers, info.expert_layer_bytes / (double) MiB,
                 cost.indexer_share, cost.allowed_layers,
-                cost.kv_host_visible ? "host-visible" : "device-local");
+                cost.kv_host_visible ? "host-visible" : "device-local",
+                cost.verify_limited ? "over device budget" : "ok");
 
         // a CPU-only run has no placement to protect: keep the previous behavior
         if (cost.fits || dev == nullptr) {
@@ -544,6 +576,9 @@ void common_autotune_apply(common_params & params, llama_example ex) {
             params.speculative.draft.n_max = n_max;
             if (!ub_explicit && n_ctx > 8192) {
                 params.speculative.draft.n_ubatch = ub_draft;
+            }
+            if (params.speculative.draft.n_ctx_window == 0 && win > 0 && (uint32_t) win < n_ctx) {
+                params.speculative.draft.n_ctx_window = win;
             }
             if (head_quant != GGML_TYPE_COUNT && params.speculative.draft.head_quant == GGML_TYPE_COUNT) {
                 params.speculative.draft.head_quant = head_quant;
@@ -556,6 +591,10 @@ void common_autotune_apply(common_params & params, llama_example ex) {
             LOG_INF("%s: MTP disabled: the draft KV no longer fits device-local memory and would "
                     "compete with the target's host cache/page cache; pass --spec-type draft-mtp "
                     "to force it\n", __func__);
+        } else if (cost.verify_limited) {
+            LOG_INF("%s: MTP disabled: with the main KV device-local, the QSA verify compute "
+                    "grows with ctx and would displace target experts here; pass --spec-type "
+                    "draft-mtp to force it\n", __func__);
         } else {
             LOG_INF("%s: MTP disabled: the draft context would displace %.1f expert layers "
                     "(allowed %.1f at indexer share %.2f); pass --spec-type draft-mtp to force it\n",

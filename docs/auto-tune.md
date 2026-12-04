@@ -102,10 +102,11 @@ terms, not from a per-model sweep. The terms are printed at `-v` as `MTP cost mo
 The draft context's fixed bytes are
 
 ```
-M_draft = KV_draft + KV_indexer_draft + R_draft + head_copy + NextN_weights
-KV_draft  = mtp_kv_tok_elems * 2 B * n_ctx * n_streams          (f16, one NextN block)
-R_draft   = n_ctx*ub_draft*2 + n_pool*ub_draft*2 + n_pool*ub_draft*4
-ub_draft  = next_pow2(max(8, (n_max+1)*n_streams))
+M_draft    = KV_draft + KV_indexer_draft + R_draft + head_copy + NextN_weights
+n_ctx_draft = n_ctx_window ? min(n_ctx, n_ctx_window) : n_ctx
+KV_draft   = mtp_kv_tok_elems * 2 B * n_ctx_draft * n_streams   (f16, one NextN block)
+R_draft    = n_ctx_draft*ub_draft*2 + n_pool*ub_draft*2 + n_pool*ub_draft*4
+ub_draft   = next_pow2(max(8, (n_max+1)*n_streams))
 ```
 
 The first `R_draft` term is the f16 attention mask, the second the indexer pool mask, the third
@@ -113,6 +114,14 @@ the f32 indexer scores; only indexer models have the last two. The draft context
 than `n_max+1` tokens per sequence, so its ubatch is capped structurally — inheriting the target's
 2048 reserved `n_ctx × 2048` buffers, which at 1M was 9.4 GiB of host compute for a context that
 drafts four tokens.
+
+The draft only predicts the next few tokens, so above 8K it runs with a recent-context window
+(8192 positions by default; `--spec-draft-ctx-window` overrides it). The window is what makes MTP
+affordable at 1M: the draft KV drops from **2 GiB to 16 MiB**, its reserved graph from 9.4 GiB to
+a few MiB, and `M_draft` from 7.9 to 2.0 displaced expert layers. At 1M the windowed MTP measured
+**22.6 TG vs 17.9 without MTP** (PP 68.7 vs 85.8), with the same draft acceptance (0.64 / mean
+2.03) as the full-context draft on the 571-token prompt; a 9k-token prompt stays coherent and the
+sliding-window eviction runs (`memory_seq_rm`) without incident (accept 0.57 / mean 2.33).
 
 The fit moves whole expert layers. One layer pushed off the device costs about 2.3% TG at long
 context, and speculation must buy at least 8% TG to justify its extra context and memory, so the
@@ -135,13 +144,19 @@ L times. It therefore cannot be amortized by drafting, unlike a fixed per-round 
 a QSA model loses MTP at long context while a regular-attention model keeps it, even when their
 draft KV footprints are similar.
 
-Two gates complete the rule:
+Three gates complete the rule:
 
-- **Device-local KV.** If `KV_draft > dev_total/4`, the draft's attention KV must live in
-  host-visible memory. There it competes with the target's host cache and page cache for
-  bandwidth and collapses prefill (measured at 1M: Qwen4 PP 87.7 → 35.0 with forced MTP; Qwen3.6
-  fails to allocate the MTP context with `ErrorOutOfDeviceMemory`). MTP is off by default in that
-  regime; `--spec-type draft-mtp` forces it.
+- **Driving KV.** If the draft KV is still larger than `dev_total/4` after the window, it must
+  live in host-visible memory, where it competes with the target's host cache and page cache and
+  collapses prefill (measured: forced full-context MTP at 1M gives PP 35.0 vs 87.7, and Qwen3.6
+  fails to allocate the MTP context). With the default window this only happens if the window is
+  deliberately set very large.
+- **Target verify budget.** The verify graph's selection/mask is O(n_ctx) per verify row. With the
+  main KV device-local, MTP is allowed only up to `dev_total/MiB × 16 + 4096` positions for a
+  block-sparse indexer (131K on the reference 8 GiB device; 256K Qwen4 measured 15.6 without MTP
+  vs 11.7 with it) and `× 32 + 4096` for dense attention (262K; Qwen3.6 256K still wins, 1M
+  exceeds the budget and would OOM). When the main KV is host-visible the verify buffers are host
+  too, so the cap does not apply — the 1M windowed Qwen4 case.
 - **Displacement.** `M_draft / expert_layer_bytes <= allowed`; otherwise the displaced expert
   layers cost more than the draft returns.
 
@@ -302,24 +317,24 @@ cost model and the KV/fit fixes. TG t/s:
 | Qwen4-35B-A3B UD-IQ4_NL | 32K | 21.1 | 21.3 | on |
 | | 64K | 19.6 | 21.6 | on |
 | | 128K | 18.7 (ub 16) | 20.0 | on, ub 8 |
-| | 256K | 14.9 (off) | 15.7 | off |
-| | 1M | 9.9 (off/on) | **17.8** | off + host KV + 8 expert layers |
+| | 256K | 14.9 (off) | 15.6 | off (verify over budget) |
+| | 1M | 9.9 (off/on) | **22.6** | on, window 8192 + host KV + 8 expert layers |
 | Qwen3.6-35B-A3B Q4_K_XL | 32K | 25.8 | 27.1 | on |
 | | 64K | — | 24.2 | on |
-| | 128K | 27.5 | 27.2 | on, ub 8 |
-| | 256K | 25.1 | 25.5 | on, ub 8 |
-| | 1M | 14.0 (off) | **20.4** | off + host KV |
+| | 128K | 27.5 | **28.1** | on, ub 8 + window |
+| | 256K | 25.1 | **25.9** | on, ub 8 + window |
+| | 1M | 14.0 (off) | **20.9** | off (verify over budget) + host KV |
 
 Single runs; session-to-session variance is ~5–10% (WDDM/thermal). Repeats of the committed build:
 Qwen3.6 256K 22.7 / 23.8 / 25.0 / 25.5, Qwen4 128K 18.8 / 20.0 / 20.1; the auto decisions were
 identical, so treat the table as the upper end, not a fixed number.
 
-MTP on costs 10–15% PP at 32–128K and buys 5–30% TG; at 256K the Qwen4 draft's displaced layers
-outweigh it and the cost model turns it off; at 1M the draft KV is host-visible for both models,
-so it is off there. Forcing MTP at 1M on Qwen4 gives 20.7 TG but 35.0 PP (vs 17.8/87.7 auto), and
-Qwen3.6 fails to allocate the MTP context (`ErrorOutOfDeviceMemory`); the default protects PP and
-constrains memory. The auto 1M rows also include the KV/fit fix: without it, Qwen4 9.9 / Qwen3.6
-14.0.
+MTP on costs 10–15% PP at 32–128K and buys 5–30% TG; at 256K the Qwen4 verify graph exceeds the
+device budget and the cost model turns it off; at 1M the 8192-position draft window keeps Qwen4's
+MTP (22.6 TG vs 17.9 without it, PP 68.7 vs 85.8), while Qwen3.6's dense verify mask exceeds the
+1M budget and stays off (20.9). Forcing Qwen3.6 MTP at 1M allocates past the device budget
+(`ErrorOutOfDeviceMemory`); the cap prevents that. The auto 1M rows also include the KV/fit fix:
+without it, Qwen4 9.9 / Qwen3.6 14.0.
 
 **Quality.** Qwen4 PPL on the same 16k-char slice: 6.8937 before and after (identical). Qwen3.6
 on the same slice: 5.9847 with auto vs 5.9809 with `-at off` (+0.06%, well inside the 0.5% gate).
@@ -327,9 +342,10 @@ on the same slice: 5.9847 with auto vs 5.9809 with `-at off` (+0.06%, well insid
 ## Behavior details
 
 - Only unset parameters are changed. `-ctk/-ctv`, `-ub/-b`, `--spec-type`, `--spec-draft-n-max`,
-  `--spec-draft-head-quant`, `-fitt`, `-np` (`--parallel`), `--mmproj-offload`/`--no-mmproj-offload`,
-  `-mmdev` and any tensor placement override (`-ncmoe`, `-cmoe`, `-ot`) are left alone; when a
-  placement override is present the tuner does nothing at all.
+  `--spec-draft-n-ubatch`, `--spec-draft-ctx-window`, `--spec-draft-head-quant`, `-fitt`,
+  `-np` (`--parallel`), `--mmproj-offload`/`--no-mmproj-offload`, `-mmdev` and any tensor placement
+  override (`-ncmoe`, `-cmoe`, `-ot`) are left alone; when a placement override is present the
+  tuner does nothing at all. Above 8K the automatic draft window is 8192 positions.
 - The mmproj is not added to `--fit-target`: the server passes its measured per-device usage to
   the fit as extra memory, so it is reserved on the device that owns it (the backend registry
   order differs from the model's GPU-first device order).

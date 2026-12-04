@@ -362,6 +362,10 @@ struct common_params_speculative_draft {
 
     int32_t n_ubatch = 0; // physical batch size of the draft context (0 - use the target's n_ubatch)
 
+    // >0: keep only the most recent N positions in the MTP draft KV. The draft only needs the
+    // recent context, and this makes its KV O(window) instead of O(n_ctx).
+    int32_t n_ctx_window = 0;
+
     ggml_type cache_type_k = GGML_TYPE_F16; // KV cache data type for the K
     ggml_type cache_type_v = GGML_TYPE_F16; // KV cache data type for the V
 

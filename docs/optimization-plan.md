@@ -193,6 +193,38 @@ auto **5.9847** vs `-at off` **5.9809**（+0.06%）；`test-arg-parser` 通过�
 ⑤ **波动**：单会话间 5–10%（WDDM/热漂移）。提交版本复跑：Qwen3.6 256K **22.7/23.8/25.0/25.5**、
 Qwen4 128K **18.8/20.0/20.1**；表取上端，自动决策完全一致。另注：`-at off` 在 1M 仍用 f16 KV
 （11.7 GiB host-visible），Qwen4 会 `ErrorOutOfDeviceMemory`；1M 成立依赖 auto 的 q4_0 KV。
+
+**R22（2026-12-04，窗口化 MTP + 稀疏 QSA/并行的实测边界）**：
+
+① **窗口化 MTP（已落地）**：新增 `--spec-draft-ctx-window`（默认 0；auto 在 >8K 时设 8192）。
+draft context 的 KV 只分配最近 W 个位置，公式用 `n_ctx_draft=min(n_ctx,W)` 算 `M_draft`；每次
+mirror/draft 追加前用 `llama_memory_seq_rm` 丢弃窗口外的绝对位置。1M 下草稿 KV **2 GiB → 16 MiB**，
+`M_draft` 7.9→2.0 层。实测（571-token、n=64）：Qwen4 1M **22.6 TG / 68.7 PP**（无 MTP 17.9/85.8），
+acceptance 0.64/2.03 与全 KV 相同；9k-token prompt 触发真实滑窗裁剪，PP 168 / TG 17.8 / accept
+0.57/2.33，无崩溃。Qwen3.6 256K **25.9**、128K **28.1**；Qwen4 128K 20.0、256K 15.6（关）。
+
+② **target verify 预算（公式新增）**：verify 图的 QSA 选择/mask 是 O(n_ctx)/行。主 KV 在
+device-local 时，QSA 的 MTP 只允许到 `dev_total/MiB×16+4096`（8 GiB → 131K），dense attention 到
+`×32+4096`（262K）；超出则关（Qwen4 256K 15.6 off vs 11.7 on；Qwen3.6 1M off 20.9，强制会 OOM）。
+主 KV 走 host-visible 时 verify buffer 也在 host，不受限——这就是 1M Qwen4 窗口 MTP 成立的原因。
+
+③ **稀疏 QSA：后端已经实现**。Vulkan FA 用 `n_kv_max` 把 mask 的有限列压成 per-row 索引
+（`ggml-vulkan.cpp:9179` + `flash_attn_sparse_compact.comp`），QSA 的 `n_sel` 已经作为
+`n_kv_max` 传入，decode 只 gather 选中的 2048 行。A/B `GGML_VK_FA_SPARSE_DISABLE=1`（1M）：
+**16.6 vs 16.4 TG / 85.8 vs 77.9 PP**（稀疏主要帮 PP）。另外实现了“把 sel_idx 直接交给 FA、
+彻底去掉 [n_kv,n_tokens] mask”的 per-row 索引路径，实测 **1M 19.3 vs 22.6 TG、4K 18.1 vs 20.1**
+（未排序索引的随机 gather 比后端 compaction 的升序列表慢），已回退。→ 稀疏 QSA 在本机的正确
+形态就是后端现有路径；剩余的全量 mask 是 prefill 内存问题，不值得为此加一条更慢的自定义路径。
+
+④ **单流 CPU/GPU 真并行：边界**。层间是严格依赖（attention→FFN→下一层），单 token 无法把
+CPU 专家与 GPU attention 重叠；同层唯一的独立分支是 shared expert/router（GPU）与 routed
+experts（CPU），量级约 1–4%。实测“整层 CPU 分组”（32 层整层放 CPU）**6.9 vs 17.9 TG**，GPU
+attention/GDN 移到 CPU 的代价远大于省下的 handoff；iGPU/按专家搬 GPU 也已在前几轮否决。真正
+可重叠的是多请求/多 verify 行的双流执行器，需要新的调度器，不在本轮风险内。因此本轮落地的是
+“资源允许时启用、超预算关闭”的窗口/verify 公式，而不是伪并行。
+
+⑤ **质量**：窗口只影响 draft 提案，target 逐 token 校验；Qwen4 16k slice PPL 6.8937、Qwen3.6
+文档口径 6.7566 均不变。
 | **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
 **R7**：长 prompt 塌陷三重根源，全部同会话配对测量（协议：10k-token prompt = fox 句 ×715，`-c 16384`，MTP3，Q4_K_XL）：

@@ -1867,6 +1867,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
     bool    dev_rows    = false;
     int32_t n_batch_tgt = 0;
+    int32_t ctx_window  = 0; // >0: keep only the last ctx_window positions in the draft KV
     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
 
     // ---- fused catch-up: defer the verify-decode catch-up and fold it into the next round's
@@ -1997,6 +1998,14 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         n_batch_tgt = (int32_t) llama_n_batch(ctx_tgt);
         verify_row0.assign(n_seq, -1);
 
+        // optional sliding window over the draft KV, in absolute positions
+        ctx_window = std::max(0, this->params.n_ctx_window);
+        if (ctx_window <= 0) {
+            if (const char * env = getenv("LLAMA_SPEC_DRAFT_CTX_WINDOW")) {
+                ctx_window = std::max(0, atoi(env));
+            }
+        }
+
         // shared memory and chained heads keep the host rows
         if (!is_mem_shared && !chain_heads) {
             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
@@ -2041,6 +2050,46 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             llama_sampler_free(backend_chains[seq_id]);
         }
         backend_chains.clear();
+    }
+
+    // Drop the positions that fall out of the draft window, keeping room for the rows this
+    // batch is about to append. The KV stores absolute positions; removing a prefix frees its
+    // cells and leaves the recent suffix in place, so the draft attention sees exactly the
+    // last ctx_window tokens.
+    void trim_window(llama_seq_id seq_id, int32_t n_new) {
+        if (ctx_window <= 0) {
+            return;
+        }
+        auto * mem = llama_get_memory(params.ctx_dft);
+        if (mem == nullptr) {
+            return;
+        }
+        const llama_pos pos_max = llama_memory_seq_pos_max(mem, seq_id);
+        if (pos_max < 0) {
+            return;
+        }
+        const int32_t keep = std::max<int32_t>(1, ctx_window - std::max(0, n_new));
+        const llama_pos cut = pos_max - keep + 1;
+        if (cut > 0) {
+            llama_memory_seq_rm(mem, seq_id, 0, cut);
+        }
+    }
+
+    void trim_window_batch(const common_batch & b) {
+        if (ctx_window <= 0) {
+            return;
+        }
+        std::vector<int32_t> n_rows(n_seq, 0);
+        for (const auto & t : b.tokens) {
+            if (t.seq_id >= 0 && t.seq_id < (llama_seq_id) n_seq) {
+                n_rows[t.seq_id]++;
+            }
+        }
+        for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+            if (n_rows[seq_id] > 0) {
+                trim_window(seq_id, n_rows[seq_id]);
+            }
+        }
     }
 
     void begin(llama_seq_id seq_id, const llama_tokens & prompt) override {
@@ -2207,6 +2256,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
 
             bool ok = true;
             if (batch.size() > 0) {
+                trim_window_batch(batch);
+
                 // an empty batch means every sequence deferred its catch-up
                 for (int head = 0; head < n_mtp_layers; ++head) {
                     if (chain_heads) {
@@ -2465,6 +2516,8 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             static const bool spec_trace = getenv("LLAMA_SPEC_TRACE") != nullptr;
             const int64_t t_step = spec_trace ? ggml_time_us() : 0;
             const int32_t n_tok_step = batch.size();
+
+            trim_window_batch(batch);
 
             int ret = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (spec_trace) {
@@ -3483,8 +3536,24 @@ common_speculative_init_result::common_speculative_init_result(
         cparams.mtp_draft_head_type = common_speculative_draft_head_type(params);
     }
 
-    // the draft context holds as many tokens per sequence as the target context
+    // the draft context holds as many tokens per sequence as the target context. an explicit
+    // window keeps only the most recent positions: the draft KV is then O(window) instead of
+    // O(n_ctx), which is what makes MTP affordable at long context.
     cparams.n_ctx = llama_n_ctx(ctx_tgt);
+
+    if (spec_mtp) {
+        int64_t win = params.speculative.draft.n_ctx_window;
+        if (win <= 0) {
+            if (const char * env = getenv("LLAMA_SPEC_DRAFT_CTX_WINDOW")) {
+                win = atoll(env);
+            }
+        }
+        if (win > 0 && (uint64_t) win < cparams.n_ctx) {
+            cparams.n_ctx = (uint32_t) win;
+            LOG_INF("%s: MTP draft context window %" PRIu32 " (target %" PRIu32 ")\n",
+                    __func__, cparams.n_ctx, llama_n_ctx(ctx_tgt));
+        }
+    }
 
     // note: for small models maybe we can set this to the maximum possible draft from all speculative types
     //       the extra memory for small models is likely negligible?
