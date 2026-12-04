@@ -15,7 +15,9 @@ number of server slots, and the device of a multimodal projector.
 Explicit flags always win; `--auto-tune off` restores the previous tuning decisions (upstream
 `--fit` with a 1 GiB margin, default KV types, four server slots and a GPU projector). The KV
 host-visible decision and the fit's host accounting are placement correctness fixes, not tuning,
-so they apply in both modes.
+so they apply in both modes. `--auto-tune off` still keeps f16 KV and the 1 GiB margin: at 1M that
+makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budget (Qwen4:
+`ErrorOutOfDeviceMemory`); the automatic q4_0 selection is part of what makes 1M fit.
 
 ## What is derived from what
 
@@ -307,6 +309,10 @@ cost model and the KV/fit fixes. TG t/s:
 | | 128K | 27.5 | 27.2 | on, ub 8 |
 | | 256K | 25.1 | 25.5 | on, ub 8 |
 | | 1M | 14.0 (off) | **20.4** | off + host KV |
+
+Single runs; session-to-session variance is ~5–10% (WDDM/thermal). Repeats of the committed build:
+Qwen3.6 256K 22.7 / 23.8 / 25.0 / 25.5, Qwen4 128K 18.8 / 20.0 / 20.1; the auto decisions were
+identical, so treat the table as the upper end, not a fixed number.
 
 MTP on costs 10–15% PP at 32–128K and buys 5–30% TG; at 256K the Qwen4 draft's displaced layers
 outweigh it and the cost model turns it off; at 1M the draft KV is host-visible for both models,

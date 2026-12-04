@@ -189,6 +189,10 @@ host-visible（会与 target 的 host KV/page cache 抢带宽，1M 下 PP 崩/�
 ④ **质量**：Qwen4 同一 16k 字符切片 PPL **6.8937 → 6.8937（逐位一致）**；Qwen3.6 同一 slice
 auto **5.9847** vs `-at off` **5.9809**（+0.06%）；`test-arg-parser` 通过。以上变更为放置/策略，
 不改变 target 的数值路径。
+
+⑤ **波动**：单会话间 5–10%（WDDM/热漂移）。提交版本复跑：Qwen3.6 256K **22.7/23.8/25.0/25.5**、
+Qwen4 128K **18.8/20.0/20.1**；表取上端，自动决策完全一致。另注：`-at off` 在 1M 仍用 f16 KV
+（11.7 GiB host-visible），Qwen4 会 `ErrorOutOfDeviceMemory`；1M 成立依赖 auto 的 q4_0 KV。
 | **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
 **R7**：长 prompt 塌陷三重根源，全部同会话配对测量（协议：10k-token prompt = fox 句 ×715，`-c 16384`，MTP3，Q4_K_XL）：
