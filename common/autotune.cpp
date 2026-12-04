@@ -636,17 +636,56 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         LOG_INF("%s: batch/ubatch %d/%d\n", __func__, params.n_batch, params.n_ubatch);
     }
 
+    size_t host_free  = 0;
+    size_t host_total = 0;
+    {
+        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu != nullptr) {
+            ggml_backend_dev_memory(cpu, &host_free, &host_total);
+            (void) host_free; // only the total prices the caches; the free reading is noise at load time
+        }
+    }
+
+    // --- host prompt-memory budgets -----------------------------------------
+    // the server keeps two RAM caches next to the model: the context checkpoints of each slot and
+    // the prompt cache. both default to a size picked for a machine with more RAM to spare than a
+    // local small-VRAM runner has (the model itself is already pinned in host memory here):
+    //   - a checkpoint stores the recurrent state of the model (not the KV of the full-attention
+    //     layers), so its size follows the model and not the context: 62.8 MiB for
+    //     Qwen3.6-35B-A3B, i.e. the default 32 checkpoints cost 2.0 GiB at any context length.
+    //   - the prompt cache can grow to --cache-ram (8 GiB) and every stored prompt brings its own
+    //     KV copy plus its checkpoints (a 256K prompt is ~3.5 GiB).
+    // price them as a share of the physical RAM so a machine with the model pinned does not end up
+    // with ~30 GiB of the caches on top. explicit flags always win; --auto-tune off restores the
+    // upstream defaults (32 checkpoints, 8 GiB prompt cache).
+    if (host_total > 0) {
+        if (params.ctx_checkpoint_mib == 0) {
+            params.ctx_checkpoint_mib = (int32_t) std::clamp<size_t>(host_total / (64 * MiB), 256, 2048);
+            LOG_INF("%s: context checkpoint budget %d MiB (the oldest are dropped beyond it)\n",
+                    __func__, params.ctx_checkpoint_mib);
+        }
+        if (!params.cache_ram_explicit && params.cache_ram_mib > 0) {
+            // the cache is only useful if it can hold at least one full state (the KV of the whole
+            // context, its draft state and its own checkpoints); a smaller budget evicts every entry
+            const uint64_t one_state_mib =
+                autotune_kv_bytes(info, params.cache_type_k, n_ctx) * n_streams / MiB +
+                (uint64_t) params.ctx_checkpoint_mib + 256;
+            int32_t budget = (int32_t) std::clamp<size_t>(host_total / (16 * MiB), 512, 8192);
+            if ((uint64_t) budget < one_state_mib && one_state_mib < 8192) {
+                budget = (int32_t) one_state_mib;
+            }
+            if (budget < params.cache_ram_mib) {
+                params.cache_ram_mib = budget;
+                LOG_INF("%s: prompt cache %d MiB (host RAM share, one full state = %" PRIu64 " MiB)\n",
+                        __func__, budget, one_state_mib);
+            }
+        }
+    }
+
     // --- load mode ---------------------------------------------------------
     // host experts must be resident: mmap'd expert pages are not pinned and cost ~2x on upload
     // and ~1.5x on decode (docs/baseline.md, benchmark 2). only pin when the host has the room.
     if (params.load_mode == LLAMA_LOAD_MODE_AUTO && host_experts) {
-        size_t host_free  = 0;
-        size_t host_total = 0;
-        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        if (cpu != nullptr) {
-            ggml_backend_dev_memory(cpu, &host_free, &host_total);
-            (void) host_free;
-        }
         if (host_total == 0 || host_total >= info.file_bytes + info.file_bytes / 4 + 2 * 1024 * MiB) {
             params.load_mode = LLAMA_LOAD_MODE_NONE;
             LOG_INF("%s: expert weights stay in host memory, loading without mmap\n", __func__);

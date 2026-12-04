@@ -1693,6 +1693,19 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
         }
     ).set_env("LLAMA_ARG_CTX_CHECKPOINTS").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
     add_opt(common_arg(
+        {"-ccm", "--ctx-checkpoint-mib"}, "N",
+        string_format("byte budget of the context checkpoints of one slot, in MiB (default: %d, 0 = no limit)\n"
+            "a checkpoint holds the recurrent state of the model (not the KV of full-attention layers), "
+            "so its size follows the model, not the context: 62.8 MiB for Qwen3.6-35B-A3B, i.e. 2.0 GiB for "
+            "the default 32 checkpoints. the oldest checkpoints are dropped beyond the budget", params.ctx_checkpoint_mib),
+        [](common_params & params, int value) {
+            if (value < 0) {
+                throw std::invalid_argument("ctx-checkpoint-mib must be non-negative");
+            }
+            params.ctx_checkpoint_mib = value;
+        }
+    ).set_env("LLAMA_ARG_CTX_CHECKPOINT_MIB").set_examples({LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}));
+    add_opt(common_arg(
         {"-cms", "--checkpoint-min-step"}, "N",
         string_format("minimum spacing between context checkpoints in tokens (default: %d, 0 = no minimum)", params.checkpoint_min_step),
         [](common_params & params, int value) {

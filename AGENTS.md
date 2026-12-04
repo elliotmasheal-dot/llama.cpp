@@ -15,6 +15,7 @@ Three documents record the performance work and are essential context before tou
 - `docs/baseline.md` — measured baseline (Qwen3.6 35B A3B on the reference machine), benchmark methodology, and the perplexity quality gate.
 - `docs/optimization-plan.md` — the implemented/rejected/rejected-with-reasons optimization list (written in Chinese). Read §6 "已知反模式" (anti-patterns) before proposing config or optimization changes: e.g. `-cmoe` + `-ncmoe` together, `--moe-cache-mib` with MTP, `-t 16`, mmap-loaded experts are all measured to be harmful.
 - `docs/auto-tune.md` — the default `--auto-tune` profile: which parameter is derived from which model/hardware/context fact, the rules, and their measured validation. Change a rule there only with a benchmark behind it (project principle), and keep `--auto-tune off` comparable to upstream `--fit`.
+- `docs/memory.md` — the measured RAM/VRAM accounting at the reference operating points (device buffers, pinned host weights, the checkpoint and prompt-cache stores), the automatic host-memory budgets, and the memory levers that were measured and rejected with their costs (weight-copy slots, mmap loading, MTP off, in-place MoE).
 
 Core project principles (from `docs/GOAL.md`): small VRAM first; algorithmic optimization over hardware upgrades; simplicity over feature breadth; **measure** — no performance claim without a benchmark behind it.
 

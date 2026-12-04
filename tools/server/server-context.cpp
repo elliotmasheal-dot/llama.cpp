@@ -2734,6 +2734,27 @@ private:
 
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
+        // [TAG_CHECKPOINT_BYTE_BUDGET]
+        // a checkpoint holds the recurrent state of the model (not the KV of the full-attention
+        // layers), so its size follows the model, not the context: 62.8 MiB for Qwen3.6-35B-A3B,
+        // i.e. 2.0 GiB for the default 32 count limit at any context length. --ctx-checkpoint-mib
+        // bounds the store by RAM instead, dropping the oldest checkpoints first (the newest, just
+        // created above, is always kept). 0 keeps the count limit as the only bound.
+        if (params_base.ctx_checkpoint_mib > 0) {
+            const size_t budget = (size_t) params_base.ctx_checkpoint_mib * 1024 * 1024;
+            size_t total = 0;
+            for (const auto & c : slot.prompt.checkpoints) {
+                total += c->size();
+            }
+            while (slot.prompt.checkpoints.size() > 1 && total > budget) {
+                const auto & old = *slot.prompt.checkpoints.front();
+                SLT_INF(slot, "dropping context checkpoint beyond the %d MiB budget (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
+                        params_base.ctx_checkpoint_mib, old.pos_min, old.pos_max, old.n_tokens, (float) old.size() / 1024 / 1024);
+                total -= old.size();
+                slot.prompt.checkpoints.erase(slot.prompt.checkpoints.begin());
+            }
+        }
+
         SLT_TRC(slot,
                 "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,

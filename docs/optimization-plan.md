@@ -289,6 +289,7 @@ attention/GDN 移到 CPU 的代价远大于省下的 handoff；把 shared expert
 - 上传 ring 加深到 4 槽：无变化（瓶颈不在管线深度）。
 - `-lm mmap+mlock`：memcpy 3 → 14 GB/s，pass 时间不变 → 稳态下 memcpy 不是限制。
 - 显存余量：`-ncmoe 30`（腾 750 MiB）反而 638 < 644 → 不是显存换页问题。
+- **内存账本与两个 host 缓存的预算（2026-12-04，R23，详见 `docs/memory.md`）**：上下文检查点存的是循环状态（62.8 MiB/个，与 ctx 无关），prompt cache 存整份状态（10k token 260 MiB、256K ~3.5 GiB），二者按 RAM 定价后 20×10k 会话 peak private **33.31 → 30.70 GiB（−2.6 GiB）**，PP/TG 不变。**设备侧没有免费余量**：权重槽 3→2 省 210 MiB 但 PP −8%（与本节"2 槽 ping-pong"一致），`-lm mmap` 省 18.9 GiB 私有提交但 PP −12.6%/TG −6%，256K 关 MTP 省 973 MiB 但 TG 31.0→19.0；`ffn_moe_weighted` 原地乘在第一轮 forward 上访问越界（已回退）。
 
 **测量注意**
 - `GGML_VK_PERF_LOGGER=1` 在 PP 会触发 `compute_ctx.expired()` 断言（split 级批提交与日志器不兼容），**decode 下可用**（R6 验证）。首次出现的慢值（FA 2.7 ms、TOP_K 2.4 ms）是 pipeline 冷编译，稳态 FA 119 µs、TOP_K 23 µs。新增 `GGML_VK_REC_TRACE=1`：每 op 的 host 侧录制耗时。

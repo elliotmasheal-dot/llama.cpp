@@ -11,7 +11,8 @@ build/bin/llama-server -m model.gguf -c 262144
 Everything else that the optimization work measured by hand is filled in: KV cache types, MTP
 speculative decoding and its draft depth, the draft-only low-precision output head, prompt batch
 sizes, pinned loading, the expert placement budget, the CPU router of the host-expert layers, the
-number of server slots, and the device of a multimodal projector.
+number of server slots, the host-memory budgets of the context checkpoints and the prompt cache,
+and the device of a multimodal projector.
 Explicit flags always win; `--auto-tune off` restores the previous tuning decisions (upstream
 `--fit` with a 1 GiB margin, default KV types, four server slots and a GPU projector). The KV
 host-visible decision and the fit's host accounting are placement correctness fixes, not tuning,
@@ -33,6 +34,8 @@ makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budge
 | expert placement (`--fit` budget) | expert layer sizes | device free memory | KV + compute + draft state |
 | CPU router | expert count | — | enabled above 8K |
 | server slots | model does not fit the device (host experts) | — | `-np` auto → 1 |
+| checkpoint budget | — | host RAM | — |
+| prompt cache | KV of `-c` (one full state) | host RAM | `-c`, number of slots |
 | projector device | `--mmproj` given | device total, KV cache size | GPU when KV ≤ 5% of the device, else CPU (host experts) |
 | vision ubatch | — | — | 2048 with one slot; capped at 1024 with more slots above 32K |
 
@@ -206,6 +209,26 @@ projector, same placement): one slot **36.4 TG / 650 PP**, four slots **27.6 TG 
 first image request also slowed every later text request by ~30% on the other slots; with one
 slot the cost is ~3%. Pass `-np N` to keep N slots.
 
+**Host prompt-memory budgets.** The server keeps two RAM caches besides the model, and
+they are priced from RAM rather than from a fixed count. A context checkpoint stores the
+*recurrent* state of the model, not the KV of the full-attention layers (the cache writes
+nothing for full attention under `PARTIAL_ONLY`), so its size follows the model and not
+the context: **62.821 MiB** for Qwen3.6-35B-A3B, which makes the upstream default of 32
+checkpoints a **2.0 GiB per-slot cache at any context length**. The prompt cache
+(`--cache-ram`, default 8 GiB) stores whole sequence states (a 256K prompt is ~3.5 GiB,
+a 10k-token prompt 259.9 MiB). On a machine that already pins 18.9 GiB of expert weights
+these two are the part that grows with use. The tuner therefore sets
+
+- `--ctx-checkpoint-mib` = `host_total / 64`, clamped to [256, 2048] MiB (627 MiB on the
+  39 GiB reference machine: 9 checkpoints instead of 32), and
+- `--cache-ram` = `host_total / 16`, clamped to [512, 8192] MiB but never below one full
+  state (the KV of `-c` plus the checkpoint budget plus 256 MiB), so the cache can always
+  hold the prompt it exists to reuse (2510 MiB here, instead of 8192).
+
+Checkpoints are evicted oldest-first beyond the budget, the same order as the existing
+count limit; partial prompt reuse (`--checkpoint-min-step`) keeps working, with fewer
+reuse points. The full measurement is in [memory.md](memory.md).
+
 **Long-context placement.** At 256K on the reference 8 GiB device the target KV (q4_0,
 1.4 GiB), the MTP context's own f16 KV (0.5 GiB), the two compute buffers at a 2048-token
 ubatch (1.36 GiB), the weight-copy slots (630 MiB), the delta-net rollback snapshots
@@ -343,7 +366,8 @@ on the same slice: 5.9847 with auto vs 5.9809 with `-at off` (+0.06%, well insid
 
 - Only unset parameters are changed. `-ctk/-ctv`, `-ub/-b`, `--spec-type`, `--spec-draft-n-max`,
   `--spec-draft-n-ubatch`, `--spec-draft-ctx-window`, `--spec-draft-head-quant`, `-fitt`,
-  `-np` (`--parallel`), `--mmproj-offload`/`--no-mmproj-offload`, `-mmdev` and any tensor placement
+  `-np` (`--parallel`), `--ctx-checkpoints`, `--ctx-checkpoint-mib`, `--cache-ram`,
+  `--mmproj-offload`/`--no-mmproj-offload`, `-mmdev` and any tensor placement
   override (`-ncmoe`, `-cmoe`, `-ot`) are left alone; when a placement override is present the
   tuner does nothing at all. Above 8K the automatic draft window is 8192 positions.
 - The mmproj is not added to `--fit-target`: the server passes its measured per-device usage to
