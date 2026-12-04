@@ -11,6 +11,7 @@
 #include <cassert>
 #include <stdexcept>
 #include <cinttypes>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
@@ -55,6 +56,15 @@ private:
     ggml_log_level min_level;
 };
 
+// The Vulkan host-visible buffer type is backed by system memory that the shaders can address,
+// so it does not consume the device-local heap. Without this, a KV cache that the runtime
+// deliberately moved off the device (llama_kv_cache's kv_host_mem) is still charged to the
+// device by the fit, and the placement stops short even though device-local memory is free.
+static bool common_fit_buft_is_host_visible(ggml_backend_buffer_type_t buft) {
+    const char * name = ggml_backend_buft_name(buft);
+    return name != nullptr && std::strstr(name, "_HostVisible") != nullptr;
+}
+
 static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
         const std::vector<std::string> & paths_model,
         const llama_model_params * mparams,
@@ -88,7 +98,7 @@ static std::vector<llama_device_memory_data> common_get_device_memory_data_impl(
     llama_memory_breakdown memory_breakdown = llama_get_memory_breakdown(ctx);
 
     for (const auto & [buft, mb] : memory_breakdown) {
-        if (ggml_backend_buft_is_host(buft)) {
+        if (ggml_backend_buft_is_host(buft) || common_fit_buft_is_host_visible(buft)) {
             ret.back().mb.model   += mb.model;
             ret.back().mb.context += mb.context;
             ret.back().mb.compute += mb.compute;

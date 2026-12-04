@@ -33,16 +33,36 @@ struct common_autotune_model_info {
     std::string arch;
     int32_t n_block   = 0; // block_count (transformer + NextN blocks)
     int32_t n_nextn   = 0; // nextn_predict_layers
+    int32_t n_layer   = 0; // trunk blocks (n_block - n_nextn)
     int32_t n_expert  = 0;
+    int32_t n_expert_used = 0; // experts active per token
     uint32_t n_ctx_train = 0;
 
     uint64_t file_bytes = 0;
 
-    uint64_t expert_bytes = 0; // all sparse expert tensors
+    uint64_t expert_bytes = 0; // all sparse expert tensors (trunk + MTP)
     uint64_t dense_bytes  = 0; // everything else that is loaded (excluding the output head)
+
+    // average and maximum routed-expert bytes of one trunk layer; the placement moves whole
+    // layers, so these convert a draft's memory footprint into displaced layers
+    uint64_t expert_layer_bytes     = 0;
+    uint64_t expert_layer_bytes_max = 0;
 
     // per-token KV elements (K + V, summed over the attention blocks), 0 if the layout is unknown
     uint64_t kv_tok_elems = 0;
+
+    // the MTP blocks: their KV cache and their weights. MTP off skips the weights (load_mtp),
+    // so the draft footprint is KV + compute reserve + head copy + these tensors
+    uint64_t mtp_tok_elems         = 0; // K + V elements per token in the MTP blocks
+    uint64_t mtp_indexer_tok_elems = 0; // indexer cache elements per token (raw | pooled)
+    uint64_t mtp_bytes             = 0; // all tensors of the MTP blocks
+
+    // block-sparse indexer (QSA/DSA): the per-row scan is O(n_ctx / kpool) and speculative
+    // decoding cannot amortize it, so it enters the MTP break-even
+    uint32_t indexer_layers    = 0; // trunk layers with an indexer key projection
+    uint32_t indexer_head_size = 0; // indexer key length
+    uint32_t indexer_n_head    = 0; // indexer query heads
+    uint32_t indexer_kpool     = 0; // smallest compress ratio above 1, 0 if not pooled
 
     // the target output head: the source of the draft-only low-precision copy
     ggml_type output_type = GGML_TYPE_COUNT;

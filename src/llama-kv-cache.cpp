@@ -106,7 +106,10 @@ llama_kv_cache::llama_kv_cache(
     // cache off the device leaves room for expert weights.
     // LLAMA_KV_HOST_MEM=0/1 forces the choice, otherwise it is made from the cache size vs. device memory
     bool kv_host_mem = false;
-    if (offload && !no_alloc) {
+    // the decision is size-based, so the no_alloc measurement of --fit must make the same one:
+    // otherwise the fit charges a cache the real context would move to system memory against the
+    // device and stops placing expert layers early
+    if (offload) {
         size_t kv_bytes = 0;
         for (uint32_t il = 0; il < n_layer; ++il) {
             if (!hparams.has_kv(il) || (filter && !filter(il))) {
@@ -122,18 +125,29 @@ llama_kv_cache::llama_kv_cache(
         } else {
             size_t dev_total = 0;
             for (uint32_t il = 0; il < n_layer && dev_total == 0; ++il) {
-                if (!hparams.has_kv(il)) {
+                if (!hparams.has_kv(il) || (filter && !filter(il))) {
+                    continue;
+                }
+                // use the device that will actually own a layer of this cache. the first KV layer
+                // is often on the CPU with back-to-front placement, and its host memory total
+                // would make every GPU layer keep its cache in device-local memory instead
+                ggml_backend_dev_t dev = model.dev_layer(il);
+                if (dev == nullptr) {
+                    continue;
+                }
+                const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+                if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
                     continue;
                 }
                 ggml_backend_dev_props props;
-                ggml_backend_dev_get_props(model.dev_layer(il), &props);
+                ggml_backend_dev_get_props(dev, &props);
                 dev_total = props.memory_total;
             }
             // more than a quarter of the device memory: the experts need that room more than the cache does
             kv_host_mem = dev_total > 0 && kv_bytes > dev_total / 4;
         }
 
-        if (kv_host_mem) {
+        if (kv_host_mem && !no_alloc) {
             LLAMA_LOG_INFO("%s: keeping the KV cache (%.2f GiB) in host memory\n", __func__, kv_bytes / 1024.0/1024/1024);
         }
     }

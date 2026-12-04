@@ -12,15 +12,19 @@ Everything else that the optimization work measured by hand is filled in: KV cac
 speculative decoding and its draft depth, the draft-only low-precision output head, prompt batch
 sizes, pinned loading, the expert placement budget, the CPU router of the host-expert layers, the
 number of server slots, and the device of a multimodal projector.
-Explicit flags always win; `--auto-tune off` restores the previous behavior (upstream `--fit`
-with a 1 GiB margin, default KV types, four server slots and a GPU projector).
+Explicit flags always win; `--auto-tune off` restores the previous tuning decisions (upstream
+`--fit` with a 1 GiB margin, default KV types, four server slots and a GPU projector). The KV
+host-visible decision and the fit's host accounting are placement correctness fixes, not tuning,
+so they apply in both modes.
 
 ## What is derived from what
 
 | parameter | model | hardware | context |
 |---|---|---|---|
 | KV cache type | KV elements per token, read from the K/V projection shapes of the attention blocks | device total (`q8` → `q5_1` → `q4_0` until the cache stays below 1/4 of it) | `-c`, number of sequences |
-| MTP draft + depth | `nextn_predict_layers` and the output head | — | 5 at ≤ 8K, 3 above |
+| KV memory | cache bytes from the model shapes | device total (host-visible above 1/4 of it) | `-c`, number of sequences |
+| MTP draft + depth | `nextn_predict_layers`, the draft KV/reserve/head bytes, the indexer per-row scan, the expert layer size | device total and free, the expert layer size | 5 at ≤ 8K, 3 above; off when the cost model says the draft displaces more than `~3.5×(1-indexer_share)` expert layers or its KV leaves device-local memory |
+| draft context ubatch | `n_max` and the number of sequences | — | 8 (or the next power of two above `(n_max+1)×streams`) above 8K; the target ubatch below |
 | draft head copy | output tensor size and type | device memory left by the placement (runtime guard) | — |
 | batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above |
 | load mode | file size | device size, host RAM | — |
@@ -41,11 +45,20 @@ decode bandwidth (~8 ms/round at 256K), so above that threshold the cache is com
 and then `q4_0`. On the reference machine (8 GiB dGPU) a 256K context therefore gets `q4_0`
 (1.5 GiB, PPL +0.15% at the c512 gate); the same context on a 24 GiB device would keep `q8_0`.
 
+The host-visible decision is made from the first **GPU** layer the cache filter includes. The
+old loop read the device total of the first KV layer, which with back-to-front placement is a CPU
+layer: its host total made every GPU layer keep its cache device-local. The decision is now also
+made in the fit's `no_alloc` measurement, and the fit charges a host-visible buffer to the host
+rather than the device. At 1M this moves 7.2 GiB of Qwen4/Qwen3.6 KV to system memory and lets the
+fit place expert layers it previously left on the host: with the same prompt, Qwen4 9.9 → 17.8 TG
+(+79%) and Qwen3.6 14.0 → 20.4 TG (+46%). At ≤256K the cache stays device-local, so the change is
+neutral there (Qwen4 256K 14.9 → 15.7, within run noise plus the MTP policy).
+
 **MTP speculative decoding.** Models that ship a NextN block (`nextn_predict_layers > 0`) get
-`--spec-type draft-mtp` automatically for the CLI, server and completion tools. The configured
-draft depth is an upper bound: 5 at short context, 3 above 8K (R9/R15/R17); the runtime narrows
-it per round (next paragraph). The target verifies every token with its exact head, so the output
-distribution is unchanged.
+`--spec-type draft-mtp` only when the speculation cost model below says the draft context fits in
+spare device capacity. The configured draft depth is an upper bound: 5 at short context, 3 above
+8K (R9/R15/R17); the runtime narrows it per round (next paragraph). The target verifies every token
+with its exact head, so the output distribution is unchanged.
 
 **Adaptive draft depth.** The speed benchmark's prompt is highly repetitive, so it accepts nearly
 every draft token. Real text does not: on the downloaded corpora the first draft token is accepted
@@ -80,6 +93,60 @@ kept, so the benchmark-shaped content is unchanged.
 
 `LLAMA_SPEC_ADAPT_MIN_P=0` restores a fixed depth, `LLAMA_SPEC_ADAPT_PROBE=<n>` changes the probe
 period and `LLAMA_SPEC_ADAPT_TRACE=1` prints every round's cap and survival estimates.
+
+**Speculation cost model.** Whether MTP is worth its memory is decided from model and hardware
+terms, not from a per-model sweep. The terms are printed at `-v` as `MTP cost model: ...`.
+
+The draft context's fixed bytes are
+
+```
+M_draft = KV_draft + KV_indexer_draft + R_draft + head_copy + NextN_weights
+KV_draft  = mtp_kv_tok_elems * 2 B * n_ctx * n_streams          (f16, one NextN block)
+R_draft   = n_ctx*ub_draft*2 + n_pool*ub_draft*2 + n_pool*ub_draft*4
+ub_draft  = next_pow2(max(8, (n_max+1)*n_streams))
+```
+
+The first `R_draft` term is the f16 attention mask, the second the indexer pool mask, the third
+the f32 indexer scores; only indexer models have the last two. The draft context never sees more
+than `n_max+1` tokens per sequence, so its ubatch is capped structurally — inheriting the target's
+2048 reserved `n_ctx × 2048` buffers, which at 1M was 9.4 GiB of host compute for a context that
+drafts four tokens.
+
+The fit moves whole expert layers. One layer pushed off the device costs about 2.3% TG at long
+context, and speculation must buy at least 8% TG to justify its extra context and memory, so the
+draft may displace at most
+
+```
+allowed = (0.08 / 0.023) * (1 - indexer_share)  ≈ 3.5 * (1 - indexer_share)   layers
+```
+
+where
+
+```
+indexer_share = c_idx / (c_idx + b_row)
+c_idx  = n_indexer_layers * (n_ctx / kpool) * indexer_head_size * bytes_per_kv_elem
+b_row  = n_layer * n_expert_used * expert_layer_bytes / n_expert
+```
+
+A block-sparse indexer scores every pool once per query row, and a verify batch of L rows pays it
+L times. It therefore cannot be amortized by drafting, unlike a fixed per-round cost. This is why
+a QSA model loses MTP at long context while a regular-attention model keeps it, even when their
+draft KV footprints are similar.
+
+Two gates complete the rule:
+
+- **Device-local KV.** If `KV_draft > dev_total/4`, the draft's attention KV must live in
+  host-visible memory. There it competes with the target's host cache and page cache for
+  bandwidth and collapses prefill (measured at 1M: Qwen4 PP 87.7 → 35.0 with forced MTP; Qwen3.6
+  fails to allocate the MTP context with `ErrorOutOfDeviceMemory`). MTP is off by default in that
+  regime; `--spec-type draft-mtp` forces it.
+- **Displacement.** `M_draft / expert_layer_bytes <= allowed`; otherwise the displaced expert
+  layers cost more than the draft returns.
+
+Both constants are hardware/placement aggregates, not model facts: 2.3% is one expert layer's
+measured relative TG near the long-context operating point on the reference machine, and 8% is the
+minimum gain that justifies a second context. A machine with more device memory or a larger host
+shifts the thresholds automatically through `dev_total`, `host` and the per-token KV sizes.
 
 **Draft head copy.** A draft-only `q4_0` copy of the output head makes a draft step 1.9x cheaper.
 The copy is built automatically when the output head is q8/q6/q5/q4/f16 and the runtime's own
@@ -222,6 +289,35 @@ every rate by ~40% in one run.
 reference 6.7566 (−0.09%, gate ±0.5%). The MoE expert cache is disabled with MTP (as before), the
 draft head copy cannot change the output, and the KV compression at 256K is within the gate.
 
+## Cross-model validation (2026-12-04)
+
+`llama-cli`, greedy, 571-token prose prompt, n=64, one run each, same 8 GiB machine, downloads
+idle. "before" is the best per-model hand/tuned value; "after" is what `--auto-tune` chose with the
+cost model and the KV/fit fixes. TG t/s:
+
+| model | ctx | before | after auto | auto MTP |
+|---|---:|---:|---:|---|
+| Qwen4-35B-A3B UD-IQ4_NL | 32K | 21.1 | 21.3 | on |
+| | 64K | 19.6 | 21.6 | on |
+| | 128K | 18.7 (ub 16) | 20.0 | on, ub 8 |
+| | 256K | 14.9 (off) | 15.7 | off |
+| | 1M | 9.9 (off/on) | **17.8** | off + host KV + 8 expert layers |
+| Qwen3.6-35B-A3B Q4_K_XL | 32K | 25.8 | 27.1 | on |
+| | 64K | — | 24.2 | on |
+| | 128K | 27.5 | 27.2 | on, ub 8 |
+| | 256K | 25.1 | 25.5 | on, ub 8 |
+| | 1M | 14.0 (off) | **20.4** | off + host KV |
+
+MTP on costs 10–15% PP at 32–128K and buys 5–30% TG; at 256K the Qwen4 draft's displaced layers
+outweigh it and the cost model turns it off; at 1M the draft KV is host-visible for both models,
+so it is off there. Forcing MTP at 1M on Qwen4 gives 20.7 TG but 35.0 PP (vs 17.8/87.7 auto), and
+Qwen3.6 fails to allocate the MTP context (`ErrorOutOfDeviceMemory`); the default protects PP and
+constrains memory. The auto 1M rows also include the KV/fit fix: without it, Qwen4 9.9 / Qwen3.6
+14.0.
+
+**Quality.** Qwen4 PPL on the same 16k-char slice: 6.8937 before and after (identical). Qwen3.6
+on the same slice: 5.9847 with auto vs 5.9809 with `-at off` (+0.06%, well inside the 0.5% gate).
+
 ## Behavior details
 
 - Only unset parameters are changed. `-ctk/-ctv`, `-ub/-b`, `--spec-type`, `--spec-draft-n-max`,
@@ -233,6 +329,10 @@ draft head copy cannot change the output, and the KV compression at 256K is with
   order differs from the model's GPU-first device order).
 - `LLAMA_SPEC_DRAFT_HEAD_QUANT` still works and takes precedence over the automatic choice
   (`none` disables the copy). `LLAMA_MOE_CPU_ROUTER=0` disables the automatic CPU router.
+- The speculation cost model only runs while speculation is left at its default. An explicit
+  `--spec-type draft-mtp` forces MTP even where the model would disable it, and
+  `--spec-draft-n-ubatch` overrides the automatic draft ubatch (8 above 8K). The terms and the
+  decision are printed at `-v` as `MTP cost model: ...`.
 - `llama-bench` has its own argument parser and does not use the tuner; pass its configs
   explicitly as before.
 - `llama-server -hf <repo>` resolves the model after argument parsing, so auto-tune only runs
@@ -248,6 +348,10 @@ build/bin/llama-cli -m model.gguf -c 4096 -st -n 128 -p "Continue the digit sequ
 
 # long context: PP ~650 with a 10k-token prompt
 build/bin/llama-cli -m model.gguf -c 262144 -st -n 32 -f prompt-10k.txt --temp 0 --top-k 1 --seed 1234
+
+# 1M: the draft KV leaves device-local memory, so MTP is off; the KV is host-visible and the
+# fit spends the freed device memory on expert layers
+build/bin/llama-cli -m model.gguf -c 1048576 -st -n 64 -f prompt.txt --temp 0 -v
 
 # vision: the projector device and the server slot count are derived
 build/bin/llama-server -m model.gguf --mmproj mmproj-Q8_0.gguf -c 262144

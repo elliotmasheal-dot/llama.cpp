@@ -11,6 +11,7 @@
 #include <cstring>
 #include <deque>
 #include <limits>
+#include <map>
 
 static const size_t MiB = 1024 * 1024;
 
@@ -36,8 +37,48 @@ static bool autotune_gguf_type_u32(const struct gguf_context * ctx, const std::s
     }
 }
 
+// smallest value above 1 in a numeric metadata array (the QSA compress ratio; 0 if absent)
+static bool autotune_gguf_arr_u32_min_above_one(const struct gguf_context * ctx, const std::string & key, uint32_t & out) {
+    const int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY) {
+        return false;
+    }
+
+    const enum gguf_type et = gguf_get_arr_type(ctx, id);
+    const int64_t n = gguf_get_arr_n(ctx, id);
+    const void * data = gguf_get_arr_data(ctx, id);
+
+    bool found = false;
+    uint32_t best = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t v = 0;
+        switch (et) {
+            case GGUF_TYPE_UINT8:  v = ((const uint8_t  *) data)[i]; break;
+            case GGUF_TYPE_INT8:   v = (uint32_t) ((const int8_t *) data)[i]; break;
+            case GGUF_TYPE_UINT16: v = ((const uint16_t *) data)[i]; break;
+            case GGUF_TYPE_INT16:  v = (uint32_t) ((const int16_t *) data)[i]; break;
+            case GGUF_TYPE_UINT32: v = ((const uint32_t *) data)[i]; break;
+            case GGUF_TYPE_INT32:  v = (uint32_t) ((const int32_t *) data)[i]; break;
+            case GGUF_TYPE_UINT64: v = (uint32_t) ((const uint64_t *) data)[i]; break;
+            case GGUF_TYPE_INT64:  v = (uint32_t) ((const int64_t  *) data)[i]; break;
+            default: return false;
+        }
+        if (v > 1) {
+            best = found ? std::min(best, v) : v;
+            found = true;
+        }
+    }
+
+    if (found) {
+        out = best;
+    }
+    return found;
+}
+
 bool common_autotune_read_model_info(const std::vector<std::string> & paths, common_autotune_model_info & info) {
     info = common_autotune_model_info();
+
+    std::map<int64_t, uint64_t> layer_exps; // trunk routed-expert bytes per block
 
     for (const std::string & path : paths) {
         struct gguf_init_params params = {
@@ -67,12 +108,22 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
             if (autotune_gguf_type_u32(gguf_ctx, a + ".expert_count", v)) {
                 info.n_expert = (int32_t) v;
             }
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".expert_used_count", v)) {
+                info.n_expert_used = (int32_t) v;
+            }
             if (autotune_gguf_type_u32(gguf_ctx, a + ".nextn_predict_layers", v)) {
                 info.n_nextn = (int32_t) v;
             }
             if (autotune_gguf_type_u32(gguf_ctx, a + ".context_length", v)) {
                 info.n_ctx_train = v;
             }
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".attention.indexer.key_length", v)) {
+                info.indexer_head_size = v;
+            }
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".attention.indexer.head_count", v)) {
+                info.indexer_n_head = v;
+            }
+            autotune_gguf_arr_u32_min_above_one(gguf_ctx, a + ".attention.compress_ratios", info.indexer_kpool);
         }
 
         for (int64_t i = 0; i < n_tensors; ++i) {
@@ -90,9 +141,35 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
                 continue;
             }
 
+            int il = -1;
+            if (sscanf(sname.c_str(), "blk.%d.", &il) != 1) {
+                il = -1;
+            }
+            const bool mtp = il >= 0 && info.n_nextn > 0 && il >= info.n_block - info.n_nextn;
+            if (mtp) {
+                // the MTP weights are skipped when MTP is off (load_mtp), so charge them to the draft
+                info.mtp_bytes += size;
+            }
+
             if (sname.find("_exps") != std::string::npos) {
                 info.expert_bytes += size;
+                if (!mtp && il >= 0) {
+                    layer_exps[il] += size;
+                }
                 continue;
+            }
+
+            if (sname.find(".indexer.k_proj.weight") != std::string::npos) {
+                const int64_t * ne = gguf_get_tensor_ne(gguf_ctx, i);
+                if (mtp) {
+                    // the cached row is raw key | pooled key
+                    info.mtp_indexer_tok_elems += 2 * (uint64_t) ne[1];
+                } else {
+                    info.indexer_layers++;
+                    if (info.indexer_head_size == 0) {
+                        info.indexer_head_size = (uint32_t) ne[1];
+                    }
+                }
             }
 
             // the per-token KV size is the output size of the K/V projections of every attention
@@ -105,6 +182,9 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
                 if (pos != std::string::npos && pos + strlen(suffix) == sname.size()) {
                     const int64_t * ne = gguf_get_tensor_ne(gguf_ctx, i);
                     info.kv_tok_elems += (uint64_t) ne[1];
+                    if (mtp) {
+                        info.mtp_tok_elems += (uint64_t) ne[1];
+                    }
                 }
             }
         }
@@ -114,6 +194,20 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
 
     if (info.arch.empty() || info.n_block <= 0) {
         return false;
+    }
+
+    info.n_layer = std::max(0, info.n_block - info.n_nextn);
+
+    // the placement moves whole layers, so the average expert layer converts the draft footprint
+    // into displaced layers; the maximum is kept for logging and for the worst case
+    if (!layer_exps.empty()) {
+        uint64_t sum = 0;
+        for (const auto & [il, bytes] : layer_exps) {
+            (void) il;
+            sum += bytes;
+            info.expert_layer_bytes_max = std::max(info.expert_layer_bytes_max, bytes);
+        }
+        info.expert_layer_bytes = sum / layer_exps.size();
     }
 
     info.dense_bytes = info.file_bytes > info.expert_bytes ? info.file_bytes - info.expert_bytes : 0;
@@ -195,6 +289,111 @@ static uint64_t autotune_kv_bytes(const common_autotune_model_info & info, ggml_
         return 0;
     }
     return (uint64_t) info.kv_tok_elems * size / (uint64_t) blck * n_ctx;
+}
+
+// --- speculative decoding cost model ---------------------------------------
+//
+// A round without speculation costs V(1) = a + b: a is the fixed part of the round (attention,
+// host/device handoff, sampling) and b the marginal row cost (host experts). With draft depth d
+// and expected accepted length L, a round costs d*D + V(L) and returns L tokens, so speculation
+// pays when L*V(1) > d*D + V(L).
+//
+// A block-sparse indexer (Qwen4 QSA) adds a per-row scan of n_ctx/kpool pools. That term scales
+// with L exactly like b, so it cannot be amortized by drafting and it lowers the speculative
+// gain. On the memory side the draft context's KV is O(n_ctx), its reserved graph is
+// O(n_ctx * draft_ubatch), and its head copy and NextN weights are fixed costs.
+//
+// The fit moves whole expert layers. Every layer pushed off the device by the draft memory costs
+// roughly MTP_LAYER_GAIN of TG at long context, so the draft may displace at most
+//
+//     allowed = (MTP_MIN_GAIN / MTP_LAYER_GAIN) * (1 - indexer_share)
+//
+// expert layers. MTP_MIN_GAIN is the minimum gain that justifies the extra complexity and the
+// risk; MTP_LAYER_GAIN is the measured relative TG of one expert layer on the reference machine
+// (16.5 -> 16.1 t/s at 1M). Both are hardware/placement aggregates, not model facts.
+static constexpr double AUTOTUNE_MTP_MIN_GAIN   = 0.08;
+static constexpr double AUTOTUNE_MTP_LAYER_GAIN = 0.023;
+
+static double autotune_type_bytes_per_elem(ggml_type type) {
+    const int64_t blck = ggml_blck_size(type);
+    if (blck <= 0) {
+        return 1.0;
+    }
+    return (double) ggml_type_size(type) / blck;
+}
+
+// the MTP draft context never processes more than n_max + 1 tokens per sequence
+static uint32_t autotune_draft_ubatch(int32_t n_max, uint32_t n_streams) {
+    const uint64_t need = (uint64_t) std::max(1, n_max + 1) * std::max<uint32_t>(1, n_streams);
+    uint32_t ub = 8;
+    while (ub < need && ub < 256) {
+        ub *= 2;
+    }
+    return ub;
+}
+
+struct autotune_mtp_cost {
+    uint64_t draft_bytes      = 0;
+    uint64_t reserve_bytes    = 0;
+    double   displaced_layers = 0.0;
+    double   indexer_share    = 0.0;
+    double   allowed_layers   = 0.0;
+    bool     kv_host_visible  = false;
+    bool     fits             = true;
+};
+
+static autotune_mtp_cost autotune_eval_mtp(
+        const common_autotune_model_info & info,
+        uint32_t n_ctx,
+        uint32_t n_streams,
+        size_t dev_total,
+        ggml_type kv_type,
+        uint32_t ub_draft,
+        uint64_t head_bytes) {
+    autotune_mtp_cost c;
+
+    // the draft context's KV cache: f16, one MTP block, O(n_ctx)
+    const uint64_t kv     = info.mtp_tok_elems         * 2ull * n_ctx * n_streams;
+    const uint64_t idx_kv = info.mtp_indexer_tok_elems * 2ull * n_ctx * n_streams;
+
+    // the reserved 2048-token graph of the target is what made the draft expensive before the
+    // ubatch cap; now the reserve is O(n_ctx * draft_ubatch)
+    const uint64_t n_pool    = info.indexer_kpool > 0 ? (uint64_t) n_ctx / info.indexer_kpool : 0;
+    const uint64_t mask      = (uint64_t) n_ctx * ub_draft * 2ull * n_streams;
+    const uint64_t pool_mask = n_pool * ub_draft * 2ull * n_streams;
+    const uint64_t score     = n_pool * ub_draft * 4ull * n_streams;
+    c.reserve_bytes = mask + pool_mask + score;
+
+    c.draft_bytes = kv + idx_kv + c.reserve_bytes + head_bytes + info.mtp_bytes;
+
+    // the same quarter-device rule that moves a large target cache to host-visible memory applies
+    // to the draft: once its attention KV no longer fits device-local memory, the draft competes
+    // with the target's host cache and page cache for bandwidth. Prefill collapses (measured at
+    // 1M: Qwen4 PP 87.7 -> 35.0 with MTP, Qwen3.6 fails to allocate the MTP context at all), so
+    // the conservative default is off. A forced --spec-type draft-mtp still works where it fits.
+    c.kv_host_visible = dev_total > 0 && kv > dev_total / 4;
+
+    const double expert_layer = (double) info.expert_layer_bytes;
+    if (expert_layer <= 0.0) {
+        // no routed experts (or unknown layout): no displacement model, keep the previous rule
+        c.fits = !c.kv_host_visible;
+        return c;
+    }
+    c.displaced_layers = (double) c.draft_bytes / expert_layer;
+
+    // indexer per-row bytes versus host-expert per-row bytes. The indexer scan reads the pooled
+    // keys of every pool, once per query row, so it is not amortized by a larger verify batch.
+    const uint64_t c_idx = (uint64_t) info.indexer_layers * n_pool * info.indexer_head_size *
+        autotune_type_bytes_per_elem(kv_type);
+    const double b_row = (double) info.n_layer * std::max(1, info.n_expert_used) *
+        (expert_layer / std::max(1, info.n_expert));
+    c.indexer_share = (c_idx + b_row) > 0.0 ? (double) c_idx / ((double) c_idx + b_row) : 0.0;
+
+    c.allowed_layers = std::max(1.0,
+            (AUTOTUNE_MTP_MIN_GAIN / AUTOTUNE_MTP_LAYER_GAIN) * (1.0 - c.indexer_share));
+    c.fits = !c.kv_host_visible && c.displaced_layers <= c.allowed_layers;
+
+    return c;
 }
 
 //
@@ -299,12 +498,7 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     const bool spec_supported = ex == LLAMA_EXAMPLE_CLI || ex == LLAMA_EXAMPLE_SERVER ||
                                 ex == LLAMA_EXAMPLE_COMPLETION || ex == LLAMA_EXAMPLE_SPECULATIVE;
     if (spec_supported && autotune_spec_is_default(params) && info.has_mtp()) {
-        params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
-        // the draft depth trades verify-batch size for accepted tokens. at short context the
-        // verify batch is cheap and a deeper draft pays off; at long context the batch grows the
-        // CPU expert union, and 3 is the measured optimum (docs/optimization-plan.md R9/R15/R17)
-        params.speculative.draft.n_max = (n_ctx <= 8192) ? 5 : 3;
-        LOG_INF("%s: MTP speculative decoding, draft depth %d\n", __func__, params.speculative.draft.n_max);
+        const int32_t n_max = (n_ctx <= 8192) ? 5 : 3;
 
         // a draft-only q4_0 copy of the output head: the target still verifies every token with
         // its exact head, so the output is unchanged and the draft step gets ~1.9x cheaper.
@@ -313,10 +507,59 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         const bool out_ok = out == GGML_TYPE_Q8_0 || out == GGML_TYPE_Q6_K || out == GGML_TYPE_Q5_K ||
                             out == GGML_TYPE_Q4_K || out == GGML_TYPE_Q5_0 || out == GGML_TYPE_Q5_1 ||
                             out == GGML_TYPE_Q4_0 || out == GGML_TYPE_F16  || out == GGML_TYPE_BF16;
-        if (env_head == nullptr && out_ok && params.speculative.draft.head_quant == GGML_TYPE_COUNT) {
-            params.speculative.draft.head_quant = GGML_TYPE_Q4_0;
-            LOG_INF("%s: draft head q4_0 copy (%.0f MiB) for MTP\n", __func__,
-                    common_autotune_draft_head_bytes(info, GGML_TYPE_Q4_0) / (double) MiB);
+        ggml_type head_quant = params.speculative.draft.head_quant;
+        if (env_head == nullptr && out_ok && head_quant == GGML_TYPE_COUNT) {
+            head_quant = GGML_TYPE_Q4_0;
+        }
+        const uint64_t head_bytes = head_quant != GGML_TYPE_COUNT
+            ? common_autotune_draft_head_bytes(info, head_quant)
+            : 0;
+
+        const bool ub_explicit = params.speculative.draft.n_ubatch > 0;
+        const uint32_t ub_draft = ub_explicit
+            ? (uint32_t) params.speculative.draft.n_ubatch
+            : (n_ctx > 8192
+                ? autotune_draft_ubatch(n_max, n_streams)
+                : (uint32_t) std::max(1, params.n_ubatch));
+
+        const autotune_mtp_cost cost = autotune_eval_mtp(info, n_ctx, n_streams, dev_total,
+                params.cache_type_k, ub_draft, head_bytes);
+
+        LOG_INF("%s: MTP cost model: draft %.0f MiB (KV %.0f + indexer KV %.0f + reserve %.0f + "
+                "head %.0f + NextN weights %.0f), displaces %.1f expert layers (%.0f MiB each), "
+                "indexer share %.2f, allowed %.1f, draft KV %s\n", __func__,
+                cost.draft_bytes / (double) MiB,
+                info.mtp_tok_elems * 2.0 * n_ctx * n_streams / (double) MiB,
+                info.mtp_indexer_tok_elems * 2.0 * n_ctx * n_streams / (double) MiB,
+                cost.reserve_bytes / (double) MiB,
+                head_bytes / (double) MiB,
+                info.mtp_bytes / (double) MiB,
+                cost.displaced_layers, info.expert_layer_bytes / (double) MiB,
+                cost.indexer_share, cost.allowed_layers,
+                cost.kv_host_visible ? "host-visible" : "device-local");
+
+        // a CPU-only run has no placement to protect: keep the previous behavior
+        if (cost.fits || dev == nullptr) {
+            params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
+            params.speculative.draft.n_max = n_max;
+            if (!ub_explicit && n_ctx > 8192) {
+                params.speculative.draft.n_ubatch = ub_draft;
+            }
+            if (head_quant != GGML_TYPE_COUNT && params.speculative.draft.head_quant == GGML_TYPE_COUNT) {
+                params.speculative.draft.head_quant = head_quant;
+                LOG_INF("%s: draft head %s copy (%.0f MiB) for MTP\n", __func__,
+                        ggml_type_name(head_quant), head_bytes / (double) MiB);
+            }
+            LOG_INF("%s: MTP speculative decoding, draft depth %d, draft ubatch %u\n",
+                    __func__, n_max, ub_draft);
+        } else if (cost.kv_host_visible) {
+            LOG_INF("%s: MTP disabled: the draft KV no longer fits device-local memory and would "
+                    "compete with the target's host cache/page cache; pass --spec-type draft-mtp "
+                    "to force it\n", __func__);
+        } else {
+            LOG_INF("%s: MTP disabled: the draft context would displace %.1f expert layers "
+                    "(allowed %.1f at indexer share %.2f); pass --spec-type draft-mtp to force it\n",
+                    __func__, cost.displaced_layers, cost.allowed_layers, cost.indexer_share);
         }
     }
 

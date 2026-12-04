@@ -148,7 +148,47 @@ TG 测量口径：短prompt（"The capital of France is" -n 128，acceptance ~0.
 | **R19 2026-12-02** | **256K 服务端画像：GPU 利用率是结构上限，不是配置错误** | 用户命令（Q4_K_XL、mmproj-BF16、`-c 256000`、`-at on`）实测：fit 只把 **2/42 层专家**放在 Vulkan1（n_part 40；Vulkan1 模型 2464 MiB、Vulkan_Host 19320 MiB）。显存账：KV q4_0 1406 + MTP ctx KV f16 500 + main compute 970 + draft compute 388 + weight-copy 槽 630（210×3）+ RS 251 + draft head 273 + dense 约 1.5 GiB → 固定开销约 4.4 GiB，8 GiB 卡在 256K 只剩约两层专家的空间。**PP**：1 s 采样的 dGPU compute 引擎 77–107%、copy 引擎 35–56%（读法见 §2），PP 已接近算力上限；server 611–632 t/s 与 target compute ~820 t/s 的差是 mirror/checkpoint/setup。**TG**：dGPU compute 28–29%、CPU 60%（机器 16 线程的 54.6%）——39–40 层 host 专家是严格串行链（每层 GPU attention 0.6 ms → 等 → CPU expert matmul ~1.1 ms，CPU 侧 DRAM 带宽受限 ~40 GB/s）；CPU 占用是真实工作，GPU 只能在 CPU 读专家时等待，**提高 GPU 占用的唯一办法是多放专家，而这需要显存**。**RAM 21.9 GiB WS** = host 权重 19.3 + mmproj 0.86 + mtmd CPU compute 0.25 + 上传/暂存约 0.6–1.4；是模型的 host 份额，不是泄漏。**上下文-放置前沿**（同一条 11 686-token Shakespeare prompt，greedy）：256000/q4 KV → 2 层，host 19320 MiB，PP 632 / TG 19.4（accept 0.619 / mean 1.72）；131072/q8 KV → 3 层，host 18854，PP 625 / TG 20.0（accept 0.619 / mean 1.72，干净 A/B，+3%）；65536 → 4 层，host 18388，PP 620 / TG 21.8（该次 accept 0.744 / mean 1.85，仅作趋势）。→ 8 GiB 上**降低 `-c` 是唯一同时改善 TG、KV 质量（q4→q8）和 host RAM 的旋钮**；必须保留 256K 时现状即实测最优 |
 | **R19a** | **两条"MTP draft ctx 腾显存"路线均实测否决** | ① draft ctx KV 跟随 target 量化（256K 500→140 MiB，fit 可多放一层）：**draft KV 走量化路径后 TG 崩**——q4_0 首轮 19.4→**11.7**，第二次请求逐步掉到 **0.03 t/s**（30 s/token）；q8_0 同样（PP 221→113、TG 8.4→4.1）。② `--spec-draft-n-ubatch 1024`（draft compute 388→203 MiB，fit 多放一层）：256K 下首个 ubatch PP **127 t/s**、第 3 个 ubatch `ErrorOutOfDeviceMemory`；f16 KV + ub 1024 同样复现。→ draft ctx 的 **f16 KV + 2048 ubatch** 是保守但必需的配置，两条路线保持非默认。另：`-c 131072` + draft head 副本在 WDDM 未完全释放上次进程显存时偶发启动 OOM（重跑两次不复现）；guard 日志新增驱动 free 值（实测 `[driver 0 MiB]`，确认 WDDM 读数不可用） |
 
+**R21 更正 R19a**：R19a 否决的是 **draft KV 量化**（q4/q8 后 TG 崩到 0.03–8）与 **ubatch 1024**
+（256K 首个 ubatch PP 127、第三个 ubatch OOM）。把 draft ubatch 限到结构值 **8** 是另一回事：它
+只去掉按 target 2048 预留的 `[n_ctx × ubatch]` 图，不改变 draft mirror 的 token 数。实测
+Qwen3.6 256K 25.5 / 128K 27.2、Qwen4 128K 20.0，均不低于各自默认；1M 下草稿 KV 2 GiB 仍走
+host-visible，所以默认关闭 MTP。`--spec-draft-n-ubatch` 仍可显式覆盖。
+
 | **R20 2026-12-04** | **再次确认 256K 解码是地板：逐项复核 + 一条"CPU/GPU 专家分工"路线的实测否决** | 协议：用户命令（Q4_K_XL、mmproj-BF16、`-c 256000 -at on`，一个 slot），`scripts/bench/ppl-corpus.txt` 前 6000 字符（1275 token）做 prompt，greedy n=32。**一轮 ≈ 81–85 ms（mean 1.72 → 21–22 t/s）**：40 个 host-expert 层 × (CPU expert matmul 0.42 ms × 2 次 + 其它 CPU 算子 ~0.25 ms) + 40 × (GPU attention/delta-net 0.43 ms，串行在 CPU FFN 之间) + 40 × Vulkan launch ~0.15 ms + target head（q8_0, n=2）2.5 ms + draft（q4_0 head）~2 ms + 收尾/采样 ~5 ms。**CPU matmul 字节账**：2 行 verify 的并集 16–19 个专家 × 1.9 MB = 30–36 MB/层，0.84 ms → **36–43 GB/s**；`tools/bench-mmid`（同形 K=2048/R=512）batch=1/2/4 = 43/34.6/31.5 GB/s，t=1 = 10.3 GB/s，L3 驻留（pinned）29.6 GB/s——即部署路径已在这台机器的 DRAM/TLB 上限（大页需要 SeLockMemoryPrivilege，本机普通进程没有），内核/线程数没有空间。线程数扫描（n=32 交错）：t=8 **29.7** / t=6 29.1 / t=7 29.1 / t=5 28.3。**MTP 的收益**：同 prompt `--spec-type none` **19.9** vs MTP **27–29**（accept 0.62/mean 1.72）——自适应深度在 256K 只 draft 1 行（二行生存率 ~0），已是最优；CLI 用 chat template 跑同一段文本时 acceptance 0.78/mean 3.1 → **28.6**，**TG 的差异是内容，不是 CLI/server 实现差异**（server 22 与 CLI 28 的"缺口"由此解释）。**MoE 缓存（cpu_share=1）**：实现了"满池即冻结"（不再每层读回 ids + 整管线同步）与**每层配额**（原实现让首轮前 13 层吃光 217 个 slot，其余 27 层命中 0）；`LLAMA_MOE_CACHE_WITH_MTP=1` 下 A/B 448/640 MiB = **24.9/23.8 vs 29.5**——仍负，机制而非调参：每层多出的 CPU/GPU 分界要付 logits/topk/down/weights 四个小拷贝（每个 0.15–0.35 ms，WDDM 提交延迟）× 2–3 个 split，而 25–30% 命中只省 0.3 ms/layer。**其它否决**：`-fitt 160` 能多放第三层专家（6933 MiB used）但 TG 29.1/30.5 vs 29.5/29.8（中性，且边距只剩 445 MiB）；`-c` 262144/131072/65536 = 22.03/22.28/22.99（短 prompt 上 R19 的 +3% 只有 ~1–4%）。**视觉**：用户配置下 BF16 CPU projector 图像 PP 47.7–48.2 t/s、文本 TG 21–22；`--mmproj-offload` 图像 56.3–56.7（+18%）但文本 **12.6–13.0（−41%）**——auto 的 CPU 选择对文本正确。**把 mmproj 重量化为 Q8_0（586 vs 861 MiB，`llama-quantize mmproj-BF16.gguf mmproj-Q8_0.gguf Q8_0`）后 CPU projector 图像 **55.0–55.9 t/s（比 BF16 +15%）**、文本 TG **22.2–22.5（不变）**、host RAM −275 MiB；同一 Q8 文件再 `--mmproj-offload` 在 256K 布局下仍然塌掉（图像 **9.5**、文本 **14.2**，WDDM 换页）——256K 的固定开销没有给 projector 留空间，**Q8_0 mmproj 是该配置下无代价的图像提速**。**质量**：PPL **6.7507**（与 R18 逐位一致），所有改动默认路径不变 |
+
+**R21（2026-12-04，Qwen4 + Qwen3.6：MTP 成本模型与长 ctx KV 放置）**：
+
+① **MTP 不再逐模型实测决定，改为公式**（`common/autotune.cpp`）。草稿固定内存
+`M_draft = f16 draft KV + indexer KV + 预留图 + head 副本 + NextN 权重`；预留图按
+`n_ctx × ub_draft` 算，`ub_draft = next_pow2(max(8, (n_max+1)×streams))`（草稿上下文每轮只
+看 ≤ n_max+1 行，继承 target 的 2048 ubatch 会在 1M 下白占 9.4 GiB host compute）。fit 以整层
+移动专家，1 层离开设备约损 2.3% TG，投机至少要 8% TG 才值得，故允许位移
+`≈3.5×(1-indexer_share)` 层；`indexer_share` 是 QSA/DSA 每行 O(n_ctx/kpool) 扫描占 target
+每行成本的比例——verify 的 L 行要付 L 次，投机摊不掉。两条硬门槛：草稿 KV > 设备/4 时必须
+host-visible（会与 target 的 host KV/page cache 抢带宽，1M 下 PP 崩/直接 OOM）→ 关；位移超过
+允许层数 → 关。`--spec-type draft-mtp` 仍可强制。
+
+| ctx | Qwen4 改前最好 | Qwen4 `-at` | Qwen3.6 改前最好 | Qwen3.6 `-at` |
+|---:|---:|---:|---:|---:|
+| 32K | 21.1 | **21.3** | 25.8 | **27.1** |
+| 64K | 19.6 | **21.6** | — | **24.2** |
+| 128K | 18.7（ub16） | **20.0** | 27.5 | **27.2** |
+| 256K | 14.9（off） | **15.7** | 25.1 | **25.5** |
+| 1M | 9.9（off/on） | **17.8** | 14.0（off） | **20.4** |
+
+② **长 ctx KV 放置修复**：`kv_host_mem` 的 `dev_total` 改为取 cache filter 内第一个 **GPU** 层
+（原来取第一个 KV 层，back-to-front 放置时它是 CPU，导致 GPU 层把 KV 留在 device-local）；
+该判定也在 fit 的 `no_alloc` 测量里执行；fit 把 `_HostVisible` buffer 记到 Host 而不是设备。
+1M 下 Qwen4/Qwen3.6 各 7.2 GiB KV 移到 host-visible，fit 从 22 层 dense/0 专家变为 41 层/8 个
+专家层，Qwen4 TG **9.9 → 17.8（+79%）**、Qwen3.6 **14.0 → 20.4（+46%）**；≤256K 设备 KV 不变。
+
+③ **1M 强制 MTP 的边界**：Qwen4 强制 MTP + ub8 = TG **20.7**，但 PP **35.0**（auto 关闭时
+17.8/87.7），且草稿 KV 2 GiB 走 host-visible；Qwen3.6 强制 MTP 直接
+`vk::Queue::submit: ErrorOutOfDeviceMemory`。默认按 PP 优先关闭，TG-only 用户可显式强制。
+
+④ **质量**：Qwen4 同一 16k 字符切片 PPL **6.8937 → 6.8937（逐位一致）**；Qwen3.6 同一 slice
+auto **5.9847** vs `-at off` **5.9809**（+0.06%）；`test-arg-parser` 通过。以上变更为放置/策略，
+不改变 target 的数值路径。
 | **R6**：① 基线口径校准：bench_moe 的 mtp 项（`-ncmoe 41`）只有 19-20 档，"基线 31" 是短prompt + tuned 配置的口径；② `UD-Q4_K_XL.gguf`（gate/up Q4_K + down Q5_K，CPU 内核快 1.8-2×）+ `-ncmoe 30` → 36-37.7 零代码；③ S1 presync（`6260ba516`）：`!use_events && n_copies==1` 的 split 若有 ≥2 个跨后端非权重输入，先对涉及的 backend 各同步一次（`split_inputs_presynced`），copy_input 跳过重复的 submit+fence —— 每层省 ~40-110 µs，TG +0.5，输出逐位一致（acceptance 0.85047 相同），PPL 门 6.8903 全 PASS，`GGML_SCHED_PRESYNC=0` 回退；④ head 重量化：`llama-quantize` COPY 模式修复（`89576cb70`，显式 `--tensor-type/--output-tensor-type` 在 only_copy 下生效），Q4_K_XL → Q4H（output.weight q8_0→q4_K，540→286 MB）→ head 7.5→3.6 ms/轮，TG +1.4；⑤ 轮内分解修正见 §2。
 
 **R7**：长 prompt 塌陷三重根源，全部同会话配对测量（协议：10k-token prompt = fox 句 ×715，`-c 16384`，MTP3，Q4_K_XL）：
