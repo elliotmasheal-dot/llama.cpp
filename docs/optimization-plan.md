@@ -508,3 +508,15 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 ③ **Qwen3.6 回归**：1M/10k PP **704.9** / TG 18.23（参考 680.7/18.1——无回归；一次 11.85 的读数是 aria2 下载突发噪声，静默窗口复测恢复）。**目标工况 PP 600+ 双模型达成**（Qwen3.6 704.9、Qwen4 664.9）。
 ④ **质量**：`bench_moe.py --only ppl`（Q4_K_XL）：6.7566 / 6.7566 / 6.7617——逐位等于该文件的历史参考值；gate 的 FAIL 是已知的 baseline.json（IQ4_XS 时代 6.8903）与 BENCH_MODEL 不匹配的文档问题（见 local-models 记录），非回归。`test-arg-parser` 通过。
 ⑤ **连带修正**：`-lm mlock` 证伪（256K A/B：421.9 vs 424.6 噪声内——upload-trace 的 memcpy 本就 19-20 GB/s，"pageable 8 GB/s" 是误读；1M 下 mlock 加载路径 OOM 2/2）。PP copies 桶修正分解：上传 1.8 s（健康）+ ~2.4 s RAW 等待/握手（router 修复吃掉了大头）。
+
+**R28（2026-12-05 夜，TG 终态测定——server 干净协议全表）**：①口径（4K，server `/completion` 无模板，greedy，cache_prompt=false）：
+| 模型 | 内容 | TG | acceptance | mean | 轮成本 |
+|---|---|---:|---:|---:|---:|
+| Qwen3.6 | digit n=128 | **44.6** | 105/105 (100%) | ~4.6 | 103 ms |
+| Qwen3.6 | count n=256 | 41.3 | 212/215 (98.6%) | ~4.4 | 107 ms |
+| Qwen4 | digit n=128 | **32.2** | 91/103 (88%) | ~3.7 | 115 ms |
+- ①口径的 44.6 = 文档天花板（R16 预测 42-43；R17 的 52.3 是同配置 + 完全循环内容 acceptance≈1 的读数）。距 50 的 11 ms/轮全部在握手墙（R16 执行器 +2%、R4 事件路径实测负、backend sampling 已默认开启、head copy 已落地——清单已尽）。
+- Qwen4 ①的差距 = acceptance 88% vs 100%（模型分布决定）+ 轮成本 +12 ms（hc 算子 + iq4_xs CPU 链）。
+- **1M 口径**：Qwen3.6 18.2（复测，无回归）/ Qwen4 15.9——CPU 专家链（DRAM 墙）+ 严格链握手（WDDM 粒度）双墙，TG 50 需 ≤20 ms/token 不可达（R25⑤ 三重验证 + 本轮复确认）。
+- **连带发现**：强制 MTP@1M（Qwen4）在 pinned 内存耗尽时 `GGML_ASSERT` 崩溃（§17，待修：分配失败应回退）。
+- TG 50 在本机（8 GiB + 35B 文件）的达成条件 = 硬件（≥13 GiB 放专家上 GPU）或更小的模型文件；软件侧杠杆清单已全部实测关闭。
