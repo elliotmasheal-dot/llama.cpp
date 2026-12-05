@@ -78,3 +78,11 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 
 - **已落地（`5c30d07c2`）**：draft fork 叶脚手架——draft-mtp 在链到达 cap 时把采样器 runner-up 记入可选的 `result_alt` 通道（"1+2" 分叉零额外 draft 成本）；server 侧 `LLAMA_SPEC_TREE_FORK` 门控接线到 `slot.spec_draft_alt`（置于 struct 末尾以保持既有位置初始化器有效）；每轮开始清空 alt 缓冲防 p_min 早退残留。**verify 侧未接线**：env 开启时叶被计算但未消费（Qwen4 32K A/B：off 24.9 / on 25.6，噪声内一致；默认路径逐位不变）。
 - **下一步（verify 接线，按 §9 影子 seq 方案）**：server-context.cpp `handle_last_sampled_token`(:646) 的树形行路由 + llama-graph 的祖先 mask 模式 + accept 遍历两叶行 + `n_max+1` 行数上限放宽。Qwen4 的 QSA 同位置 cell 需先验证池索引行为（kpool 按位置聚合——同位置两 cell 是否互染）。
+
+## 11. verify 接线的完整文件级方案（读 accept 流程后的定稿）
+
+- **accept 行走器**（greedy）：`common_sampler_sample_and_accept_n(smpl, ctx_tgt, spec_i_batch, spec_draft)`（common/sampling.cpp）按 spec_i_batch 逐行走链；树形需要新增树感知变体 `..._n_tree`：走链到 fork，然后检查叶 1（row n-1）与叶 2（row n，spec_draft_alt）——叶 1 匹配则接受链+叶 1，否则叶 2 匹配则接受链+叶 2（alt token 作为位置 fork+1 的接受 token），否则停在 fork 前。probabilistic 路径走 rejection（`spec_draft_q`），树形叶 2 需要 alt 的分布（result_q 扩展，原型可先 greedy-only）。
+- **回滚**：部分接受走 `slot.spec_ckpt.load_tgt(...)`（checkpoint 恢复到已接受前缀）——**同位置叶 cell 的清理由 checkpoint restore 自动完成**（§9 的 seq_rm 局限被 checkpoint 机制绕开），影子 seq 仅在无 checkpoint 的 RS 路径才必需。
+- **mask**：llama-graph 的 mask 填充处为叶 2 的行加"屏蔽叶 1 cell"（树模式输入，env 门控）。
+- **行数**：`n_draft + 1` 行（alt 行）；`spec_i_batch` 与 `GGML_ASSERT(spec_i_batch.size() == n_draft + 1)`（server-context.cpp :4944）相应 +1。
+- **改动文件**：common/speculative.h/.cpp（alt 通道——已落地）、common/sampling.cpp（树行走器）、tools/server/server-context.cpp（行路由 + 行走器调用 + alt 的 spec_prompt/q 配对）、src/llama-graph.cpp（mask 树模式）。验证门：greedy 输出与线性 draft 逐位一致 + LLAMA_SPEC_ACCEPT_TRACE 的接受统计 + ①口径 TG A/B。
