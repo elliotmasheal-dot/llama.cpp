@@ -288,16 +288,16 @@ attention/GDN 移到 CPU 的代价远大于省下的 handoff；把 shared expert
 
 ⑥ **router-at-4K A/B（同会话配对，digit n=128）**：auto 默认 **TG 39.4** vs `LLAMA_MOE_CPU_ROUTER=1` **38.2**——中性偏负，与 R7 的"短 ctx 无代价"一致，**auto 的 ">8K 才启用 router" 规则维持不变**（R17 手调 52.3 与 auto 的差距不是 router）。测量插曲：一次 B 轮读到 PP 5.3 / TG 6.3，复跑恢复 38.2——是 aria2-next/rayburst 存在时的瞬态下载风暴（[[bench-environment-noise]] 的既知噪声），配对复测规避。**口径①（交互 TG 50）的现状**：auto 实测 35-43（digit/count 内容，acceptance 0.59-0.71 波动），R17 手调 52.3 需要人工循环内容 + mean ≥6.5；auto 距 50 的差距在内容 acceptance（KV 类型 q8K/q4V vs q8/q8 是敏感项，但 V-q4 是质量规则的一部分，不为此翻转），结构性手段只剩树形 draft 提 mean（多轮工程）。
 
-⑧ **PP 逐 op 归因到手（PERF_LOGGER 实际可用——插桩证实 PP split 图到达 logger 块（nodes=1090，query_idx≈500，expired=0），此前"静默无输出"是 grep 只看了文件尾部的误判；R6/R23 的"PP 断言"记录同样过时）**。Qwen4 1M/2k prompt（ub2021，1 pass，logger 开销 5×，记录的 GPU 时间 ~2.4 s）的 top ops：
+⑧ **PP 逐 op 归因（更正版）**：PERF_LOGGER 实际覆盖 PP——插桩证实 PP split 图到达 logger 块（nodes=1090，query_idx≈500，expired=0），此前"静默无输出/PP 断言"是 grep 只看文件尾部与旧构建的误读。Qwen4 1M/2k prompt（ub2021，1 pass，logger 开销 ~5×）的 top ops（合计 GPU 时间 ~1.3-1.5 s/pass，与"上传 1.8 s + 计算 ~1.3 s"的 pass 模型一致）：
 
 | op | 总时间 | 归属 |
 |---|---:|---|
-| FLASH_ATTN_EXT（QSA 稀疏预填） | 351 ms | 10 个 QSA 层，~35 ms/层/pass |
-| **MUL_MAT q8_0 m=12288 n=2021 k=2048 等 6 个稠密形状合计 ~780 ms** | **~300 GFLOPS** | **host-expert 层的 dense 投影（hc_mult=6 → m=12288）跑在 CPU 上**——速率指纹 = CPU MMQ（GPU 同形状应为 3-5 TFLOPS） |
-| MoE 合计（iq4_xs gate/up 218+162、down q4_K 122+q5_K 96） | ~600 ms | **6.9-7.9 TFLOPS**（微基准的 2.99 是小 batch 形状；PP 实跑很快，内核彻底洗清） |
+| FLASH_ATTN_EXT（QSA 稀疏预填） | **351 ms** | 10 个 QSA 层，~35 ms/层/pass——**PP 最大的单项** |
+| MoE 合计（iq4_xs gate/up、q4_K/q5_K down） | ~600 ms | **6.9-7.9 TFLOPS**（微基准 2.99 是小 batch 形状；PP 实跑很快） |
+| 稠密 MUL_MAT q8_0（m=12288 等） | ~110-330 ms | **9.2 TFLOPS，GPU**（更正：早前"~300 GFLOPS、CPU-resident dense"是把行内 total 误读为单次耗时的假象，且 buf-trace 证实权重在 Vulkan1、b=0） |
 | GATED_DELTA_NET / DSV4_HC_PRE+POST / GET_ROWS | 108/120/100 ms | Qwen4 结构项 |
 
-**这就是 Qwen4-vs-Qwen3.6 的 1M PP 差距来源**：hc_mult=6 让 Qwen4 每 host 层的 dense 投影是 Qwen3.6 的 ~6×，而这些投影随 host-expert 层落在 CPU（R10j 的 backend_from_buffer 链）。**修复方向：把 host-expert 层的 dense 投影放回 GPU**（权重仅 ~25 MB/层；当前 34 层 × ~23 ms/层 ≈ 780 ms/pass），预期 **PP +30%（493 → ~640，600 达标）**。验证：sched buf-trace 确认这些 op 的 backend、放置后 TG 不回归（device 加 ~0.8 GiB 需要放置适配）。
+**PP 剩余的第一杠杆是 FLASH_ATTN_EXT 稀疏预填内核**（351 ms/pass，QSA 层的逐 query workgroup 结构与 R23③ 的 ATTN_PV 同类并行度问题）；MoE 与 dense 都在各自速率附近。Qwen4-vs-Qwen3.6 的 1M PP 差距（493 vs 681）由此组合解释：QSA 层的 FA 项 + 每 pass 上传 18.8 vs 16.4 GiB。FA 稀疏预填的内核改造（workgroup 布局 / KV split）是 shader 级工程，本轮未实施。
 
 **R8（2026-11-29，bench 口径修正 + P0-2）**：① **R7 的 bench 塌陷归因修正**。旧 `llama-bench:test_prompt` 在 PP 时把全部 token 标为 output：每 pass 额外计算 2048 行 LM head，并保留 `n_batch×n_vocab×4 ≈ 1.24 GiB` 的**热** logits 输出 buffer；同时 worst-case reserve 按 `n_batch` 预留 1.16 GiB（**冷**，分配后不读写）。修复（`test_prompt` 只输出最后一行 + `n_outputs_max=1`）后：10.4k 协议 ncmoe 30 **125.5 → 228.5**（31 256.5，与旧值一致）；16k（d6000+p10000）悬崖从旧记录 ~30–31 移到 **29→30**（28/29: 74/76；30–33: 127–134）。单独恢复 1.9 GiB reserve 在 ncmoe 30/31 上无差异（127.95 vs 127.45；132.90 vs 134.36）→ **reserve 是记账问题，R7 的 bench 2× 塌陷来自热 logits/LM head，不是 slot 分配时机**。② **P0-2**：槽池在 context 初始化、output/KV/compute 之前分配（`LLAMA_MOE_EAGER_SLOTS=0` 回退 lazy，lazy 仍兜底）；**MTP context 只扫描 NextN 层**——否则 draft 会为 target 的 trunk host 专家层再建一份 528 MiB 池，实测 10k TG **8.4 → 23.3**；eager/lazy 在 16k bench（134.36 vs 133.86）与 10k CLI（23.6 vs 23.3）均中性；fit 记账收紧为 `op_offload && n_ubatch≥32 && n_part>0`。槽池实际 **528 MiB**（Q4_K_XL，ncmoe≤33；最大 host 单张量 176 MiB×3）/ **630 MiB**（-cmoe/41；210×3）——文档此前 486 MiB 偏低。③ 10k CLI 复核：PP 237–238、TG 21.9–23.6（acceptance 0.70–0.75 / mean 3.10–3.26），与 R7 的 27.9 差异主要来自 acceptance/mean-len，长 ctx 无塌陷。④ PPL 门（Q4_K_XL 本文件口径）：gpu-split **6.7566** / cache **6.7566**（逐位一致）/ CPU **6.7451**（−0.17%），PASS；cache 不改变数值路径。P0-3（used 掩码按 ids 指针缓存）经复核为上游 `copy_experts.reset()` 已限定在单图内，**非缺陷**。⑤ P0-4：host-weight 拷贝的回退路径（view 或大于槽步长）此前仍按 slot 事件同步，跳过紧邻 split 的 WAR；现按输入记录 `inputs_pooled`，回退输入改等最近事件。强制回退（`-ot '^output\.weight=CPU'`）的 1-chunk PPL 7.6176 与正常路径一致；全量 PPL 门与修复前逐位一致。详见 `analysis/05-perf-logic-audit.md`。
 
