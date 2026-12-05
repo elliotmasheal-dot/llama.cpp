@@ -495,3 +495,9 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 **R25 追加（FA tile 旋钮在稀疏预填路径的否定结果）**：2k prompt 配对测量，默认调优 PP **438.1** vs GGML_VK_FA_BR=32 GGML_VK_FA_BC=64 覆盖 PP **133.1**（3.3× 恶化，2026-12-05）——手动 tile 覆盖远差于 get_fa_tuning_params 的默认选择，tile 旋钮不是 FA 稀疏预填（351 ms/pass）的改进路径；提升该单项需要新的内核结构（workgroup 布局/KV split 的 shader 工程），不是调参。
 
 **R26（2026-12-05，Qwen4 tied-output 的 draft head 副本——审计修复表 P1-3 落地）**：① `common_autotune_read_model_info` 识别 tied output（无字面 `output.weight` 时以 `token_embd.weight` 计 head 尺寸/类型）；② `qwen4exp.cpp` 的 MTP 图改用 `output_dft` 优先（对齐 qwen35moe）；③ 副本类型按源精度选：q8_0 源 → q4_0（R17），q6_K 及其它 K 系 → **q5_1**。测量（Qwen4 32K，loop 内容，greedy 配对）：无副本 acceptance 0.688/mean 2.47/TG **26.6**（n=128）；q4_0 副本 acceptance **0.614**（提案质量损失，R6"罚两次"再现，n=64 受污染对照）；**q5_1 副本 acceptance 计数逐位相同（75/109）、TG 26.9（+1%）、draft dur(g) 12.4→11.9 ms/call**。副本 363.8 MiB，fit 预留生效。`test-arg-parser` 通过；质量路径不变（target 仍用原 q6_K head 逐 token 校验）。修复前 Qwen4 的 draft step 4-9 ms（审计 P1-3），副本使其回到 Qwen3.6 同机制。
+
+### R25 追加（2026-12-05 夜）：mlock 杠杆证伪 + PP copies 桶的修正分解
+
+- **PP pass 的 sched-trace 全分解（2k prompt，ub2048）**：`splits = 164 | copies = 4241.6 | submit = 575.6 | total = 4837 ms [gpu: 340.9, cpu: 234.7]`——**GPU 每 pass 仅 0.34 s（7%）**；copies 桶 4.24 s = 专家上传 1.8 s（回调 memcpy，19-20 GB/s 健康）+ **~2.4 s 的 RAW 等待与逐层激活握手**（GPU 0.34 s 被 52 ms/层的 memcpy 饿死是表象，本质是 attn→MoE→attn 的串行依赖链）。图构建仅 42 ms/pass（graph-build trace），非缺口。
+- **mlock 杠杆证伪**：256K 同会话 A/B：auto（load none）PP **421.9** vs `-lm mlock` PP **424.6**（噪声内）——upload-trace 早前实测 memcpy 本就 19-20 GB/s（Vulkan_Host 源），"pageable 8 GB/s" 是对早前数据的误读；且 `-lm mlock` 在 1M 复现设备 OOM（2/2，mlock 加载路径改变 buffer 分配）。mlock 不入 auto 规则。
+- **PP 剩余杠杆（结构性）**：跨 pass 的专家上传预取流水线（pass k+1 的全 256 专家上传在 pass k 计算期间发——PP 大 batch 下无需 ids，可无条件预取；槽池前瞻已证不是瓶颈，需要的是 pass 级流水线）。若上传 1.8 s 完全隐藏：pass → max(1.8, 2.6) ≈ 2.6-3 s → PP ~680-780。调度器级工程，未实施。
