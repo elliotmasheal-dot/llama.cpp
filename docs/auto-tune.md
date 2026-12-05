@@ -279,7 +279,14 @@ Margins below ~128 MiB start to place layers into the driver's own reservation, 
 where the paging cliff is (measured collapse to 22–24 t/s; see the fit's margin rule).
 
 **CPU router.** Above 8K the routers of the host-expert layers move to the CPU, which removes one
-GPU→CPU sync point per layer (R7: +13% TG at 10k; neutral at short context).
+GPU→CPU sync point per layer (R7: +13% TG at 10k; neutral at short context). At PP-scale batches
+(≥ `LLAMA_MOE_ROUTER_DEV_MIN`, 64 tokens) the router runs on the device through the shadow copies
+of the host router weights — the large-batch path uploads every expert anyway, so the ids are
+never read back and a CPU router would only cost one RAW copy-out wait per layer (measured
+Qwen4 1M: the shadow path is worth PP 505.7 -> 664.9, R27). The shadow creation needs the
+layer's norm tensors to locate the device; hc architectures (Qwen4) carry them in
+hc_attn_norm/hc_ffn_norm, which the creation now falls back to — without that, Qwen4 never had
+shadows and its whole PP ran the router on the CPU.
 
 **Server slots.** When the model does not fit the device and `-np` is left at auto, the server
 uses one slot instead of the default four. With four unified slots the per-slot contexts compete
