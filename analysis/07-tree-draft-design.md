@@ -116,3 +116,7 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 线性行走器（`sample_and_accept_n` :698-730）的 bonus 行为：链断在位置 k 时，位置 k 的正确 token 由最后一行**无条件采出并接受**（bonus）——即每个 verify 轮的 mean = E[链接受数] + 1，最后一个位置**从不丢失正确 token**。"1+2" fork 的叶 2（同位置 runner-up）命中当且仅当 bonus 采样等于叶 2——而线性行走器在该情形已把该 token 作为 bonus 接受。**fork 对 mean 的边际增益为零**；它只可能减少被拒后缀行的计算浪费——但被拒行浪费的是计算不是 token，且行数成本（CPU 专家并集 + FA 扫描）不因树形下降。R16"树形提 mean"的前提（被拒分支丢 token）对带 bonus 行的本 fork MTP verify 不成立；现有 MTP 循环的 fuse-catchup 已经实现"从最近验证 token 续链"（跨轮树形等价物）。
 
 **结论**：①口径 TG 50 的"树形 draft"杠杆在 bonus-row verify 结构下无效——已落地 fork 叶（5c30d07c2）与树行走器（b396393ba）保留为惰性代码并在此记录其前提不成立；更深树（k>2 共享计算）同样受行成本与 bonus 结构约束。①口径的剩余杠杆回到：每行 acceptance（draft 质量，模型分布决定）与每行成本（CPU 专家并集带宽墙）——两者均已实测到墙。
+
+### §17 MTP@1M 的强制路径崩溃记录（2026-12-05 夜）
+
+`--spec-type draft-mtp -fitt 2048` 在 Qwen4 1M：draft ctx 创建时 `GGML_ASSERT(ctx->mem_buffer != NULL)`（ggml.c:1658）——前置 "Failed to allocate pinned memory" ×2。host 内存压力下（23.4 GiB 权重 + 6 GiB host KV + draft ctx）pinned 分配失败未被捕获。待修：draft ctx 的分配失败应回退（关 MTP + WARN）而非 assert。auto 的 MTP-off 规则维持。
