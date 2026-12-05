@@ -491,3 +491,5 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 3. ~~**两卡专家并行**~~（**否决，2026-11-26 用户裁决**，理由与边界见 §4 反模式末条）。
 4. **混合量化**：CPU 层 Q4_K（已由 Q4_K_XL 文件等效达成）/ 更低 bpw 变体；head 可再探 q4_0/q3（PPL 判定）。
 5. **功耗测量**：LibreHardwareMonitor 或 CPU 占用代理（尚无数据）。
+
+**R25 追加（FA tile 旋钮在稀疏预填路径的否定结果）**：2k prompt 配对测量，默认调优 PP **438.1** vs GGML_VK_FA_BR=32 GGML_VK_FA_BC=64 覆盖 PP **133.1**（3.3× 恶化，2026-12-05）——手动 tile 覆盖远差于 get_fa_tuning_params 的默认选择，tile 旋钮不是 FA 稀疏预填（351 ms/pass）的改进路径；提升该单项需要新的内核结构（workgroup 布局/KV split 的 shader 工程），不是调参。
