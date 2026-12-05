@@ -1,0 +1,60 @@
+# 07 — 树形 draft（tree speculative decoding）实施设计
+
+- 日期：2026-12-05
+- 状态：设计完成，未实施（代码实施是调度/图层的多轮工程）
+- 动机：R16 §7.0a 定位——在线性 draft 深度扫描（n_max 3/5/6/7/8 全部实测）中，verify 行数的 CPU 专家并集按行增长，边际收益与边际成本打平；**把 mean 从 ~3.3 推向 4.5+ 而不增加每轮 verify 行成本的结构改动只剩树形 draft**。①口径（交互 TG 50）的最后一根杠杆。
+- 前置实测（R16/R17/R18/R26）：verify 行成本 = CPU 专家并集（4 行 ≈ 1.18× 单行×3 张量带宽墙）+ 每行 FA/QSA 扫描 + head；draft 每步 ~1.2-1.5 ms（q4_0/q5_1 副本后）；acceptance 由内容决定（0.55-0.96）。
+
+## 1. 核心思想与实测依据
+
+线性链 draft 每轮提交 n_max 行 verify，被拒的**后缀行全部浪费**（它们的 CPU 专家并集、FA 扫描、head 行都白付）。树形 draft 在每个分叉点提交 k 个候选，一次 verify 后取最长被验证路径——被拒的是**分支**，同一深度的候选共享祖先的 verify 成本。
+
+实测成本模型（R16 表，短 ctx 31 host 层）：
+
+| 方案 | 每轮 verify 行数 | mean（可期） | 每轮成本 | TG |
+|---|---:|---:|---|---|
+| 线性 n_max 5（现状） | 6 | 3.3-5.1 | 6 行并集 + 6 行扫描 | 40-43 |
+| 树形 k=2, D=4（8 节点） | 9 | ~4.5-5.5 | 9 行并集（并集次线性增长）+ 9 行扫描 | 目标 48-55 |
+| 树形 k=4, D=3（13 节点） | 14 | ~5-6 | 14 行 | 由实测定 |
+
+关键收益机制：**每轮浪费行数从 (n_max − mean) 变为 (节点数 − mean)**，而节点数的并集增长是次线性的（同层候选多数落入相同专家）。R16 的分块税实测（batch 3×2 = 1.5% 额外）说明 CPU 并集对行数不敏感——树形的主要新增成本是 FA/QSA 的每行扫描与 head 行。
+
+## 2. Qwen4（QSA）/ Qwen3.6（dense）的 verify 端差异
+
+- **Qwen4**：每个 verify 行已有独立的 QSA indexer 扫描与 per-row 选择（`indexer_sel`），树形 mask 天然兼容——每行的注意力列由它自己的 indexer 决定，唯一要加的是**行间因果关系从"全前缀"改为"仅祖先链"**：fused top-k mask 之外还要乘一个树形因果 mask（[n_rows, n_rows] 三角按树结构置 0/−inf）。索引器扫描本身不看其它 verify 行（它只对池打分），无需改动。
+- **Qwen3.6**：dense verify 的 mask 是 [n_kv, n_rows] 因果；树形要把它换成"祖先掩码"（同上），GDN 层的递推状态按行推进**与树形不兼容**——GDN 是严格串行扫描（每行依赖前一行的状态）。**树形 verify 对 Qwen3.6 的 30 个 GDN 层必须按祖先链分批递推**（每条根到叶路径一段），即 GDN 层要按树深度分 D 次 forward（每段 batch = 该深度所有存活节点）。这是 Qwen3.6 树形的主要实现成本；Qwen4 同样有 GDN 层（30/40），同样受此约束。
+
+## 3. draft 端的分支 KV 问题（最大的工程点）
+
+树形候选在分叉后各自有独立 hidden 状态 → draft ctx 的 KV 必须按分支保存。三个方案：
+
+1. **每分支独立 KV 区**（seq per branch）：draft ctx 用 n_seqs = 树宽的逻辑序列，每候选一条；draft ubatch 现有结构支持多序列（`n_seqs`）。成本：draft KV × 树宽（窗口 8192 × k=4 × f16 × 1 层 ≈ 64 MiB，可承受）；draft 计算按层批量（同深度节点一个 ubatch，n_seqs 个分支）。
+2. **重算式**：verify 后只保留被接受路径，其余分支 KV 用 `llama_memory_seq_rm` 丢弃（窗口 MTP 已有该机制）。每个 draft 步只对存活分支计算。
+3. **混合**：宽度 2-4 时方案 1 足够；宽度 >4 才考虑重算。
+
+draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现为 `(n_max+1)×streams`）。
+
+## 4. accept/采样端
+
+- greedy：从 verify 的逐行 argmax 中走树——从根开始，若子节点与 verify 行的 argmax 一致则下降，取最长一致路径。现有 `common_speculative` 的 accept 逻辑改为树遍历（~50 行）。
+- probabilistic：rejection sampling 沿被接受路径照旧（target 分布不变，无偏性保持）。
+- 自适应深度控制器（R18 的 P(survival) 估计器）映射到树的剪枝：survival 阈值改为"该分支继续扩展的期望增益 > 该分支的 verify 边际成本"。
+
+## 5. 图层改动
+
+- verify ubatch 行数上限从 `n_max+1`（8）放宽到节点数（k×D+1，k=4/D=3 → 13）——QSA reserve 与 verify compute buffer 公式按新行数计（`common/autotune.cpp` 的 MTP cost model 加树形项）。
+- 树形因果 mask 生成：`llama-graph.cpp` 的 mask 填充处加树结构模式（现有 host 侧 mask 填充分支即可）。
+- MTP 镜像（draft 侧 prefill）不受影响（仍是线性链）。
+
+## 6. 预期与验收
+
+- **目标**：①口径（4K digit/count 内容）TG 43.5 → **50+**（mean 3.3→4.5+，每轮成本 +30-50%）；256K/1M 的 TG 预计 +10-20%（verify 行成本占比更高，收益折损）。
+- **质量门**：greedy 输出与线性 draft 逐位一致（target 逐 token 校验不变）；PPL 不经过 draft，逐位一致；acceptance 语义变化需在 A/B 中对照 mean/round。
+- **回归风险**：R16 的行分块执行器失败教训（行分块让 FA 的 K/V 重复读翻倍）不适用于树形——树形的额外行是 draft 提案，不是同一 batch 的重扫。
+- **分阶段**：先做 k=2/D=3（5 节点，改动集中在 mask + draft 分支 KV + accept 遍历），量化收益后再扩宽度。
+
+## 7. 与已否决方向的边界
+
+- R16 行分块执行器（verify-chunks）：同 batch 行的分块重扫，已实测负——树形不共享该机制。
+- R18 自适应深度：树形是它的推广（线性 = 宽度 1 的树），R18 的生存率估计器直接复用。
+- R26 的 draft head 副本：树形的每步 draft GEMV 次数不变（每节点一次），副本继续有效。
