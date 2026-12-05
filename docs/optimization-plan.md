@@ -493,3 +493,5 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 5. **功耗测量**：LibreHardwareMonitor 或 CPU 占用代理（尚无数据）。
 
 **R25 追加（FA tile 旋钮在稀疏预填路径的否定结果）**：2k prompt 配对测量，默认调优 PP **438.1** vs GGML_VK_FA_BR=32 GGML_VK_FA_BC=64 覆盖 PP **133.1**（3.3× 恶化，2026-12-05）——手动 tile 覆盖远差于 get_fa_tuning_params 的默认选择，tile 旋钮不是 FA 稀疏预填（351 ms/pass）的改进路径；提升该单项需要新的内核结构（workgroup 布局/KV split 的 shader 工程），不是调参。
+
+**R26（2026-12-05，Qwen4 tied-output 的 draft head 副本——审计修复表 P1-3 落地）**：① `common_autotune_read_model_info` 识别 tied output（无字面 `output.weight` 时以 `token_embd.weight` 计 head 尺寸/类型）；② `qwen4exp.cpp` 的 MTP 图改用 `output_dft` 优先（对齐 qwen35moe）；③ 副本类型按源精度选：q8_0 源 → q4_0（R17），q6_K 及其它 K 系 → **q5_1**。测量（Qwen4 32K，loop 内容，greedy 配对）：无副本 acceptance 0.688/mean 2.47/TG **26.6**（n=128）；q4_0 副本 acceptance **0.614**（提案质量损失，R6"罚两次"再现，n=64 受污染对照）；**q5_1 副本 acceptance 计数逐位相同（75/109）、TG 26.9（+1%）、draft dur(g) 12.4→11.9 ms/call**。副本 363.8 MiB，fit 预留生效。`test-arg-parser` 通过；质量路径不变（target 仍用原 q6_K head 逐 token 校验）。修复前 Qwen4 的 draft step 4-9 ms（审计 P1-3），副本使其回到 Qwen3.6 同机制。
