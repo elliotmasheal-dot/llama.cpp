@@ -856,6 +856,61 @@ std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sample
     return common_sampler_sample_and_accept_n(gsmpl, ctx, idxs, draft, grammar_first);
 }
 
+std::vector<llama_token> common_sampler_sample_and_accept_n_tree(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, int32_t fork, bool grammar_first) {
+    GGML_ASSERT(idxs.size() == draft.size() + 1 && "idxs.size() must be draft.size() + 1");
+    GGML_ASSERT(fork >= 0 && (size_t) fork + 1 < draft.size() && "the fork leaf must have a sibling");
+
+    const llama_vocab * vocab = llama_model_get_vocab(llama_get_model(ctx));
+
+    std::vector<llama_token> result;
+    result.reserve(idxs.size());
+
+    // walk the chain exactly like the linear walker (rows idxs[0..fork-1] test draft[0..fork-1])
+    size_t i = 0;
+    for (; i < (size_t) fork; i++) {
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[i], grammar_first);
+
+        common_sampler_accept(gsmpl, id, true);
+
+        result.push_back(id);
+
+        if (draft[i] != id || (llama_vocab_is_eog(vocab, id) && i + 1 < draft.size())) {
+            return result; // chain broke before the fork: the leaf rows are discarded
+        }
+    }
+
+    // the row of the last chain token predicts the token at the fork position: its sample
+    // tests leaf 1, and the same sample re-used tests leaf 2 - no extra forward for either
+    const llama_token id_fork = common_sampler_sample(gsmpl, ctx, idxs[fork], grammar_first);
+
+    if (id_fork == draft[fork]) {
+        // leaf 1 lands: accept it, then the bonus comes from leaf 1's own row
+        common_sampler_accept(gsmpl, id_fork, true);
+        result.push_back(id_fork);
+
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[fork + 1], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+
+        return result;
+    }
+
+    if (id_fork == draft[fork + 1]) {
+        // leaf 2 lands: the alternative at the fork position, bonus from its own row
+        common_sampler_accept(gsmpl, id_fork, true);
+        result.push_back(id_fork);
+
+        const llama_token id = common_sampler_sample(gsmpl, ctx, idxs[fork + 2], grammar_first);
+        common_sampler_accept(gsmpl, id, true);
+        result.push_back(id);
+
+        return result;
+    }
+
+    // both leaves missed: the chain alone is the round's result
+    return result;
+}
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl) {
     return llama_sampler_get_seed(gsmpl->chain);
 }

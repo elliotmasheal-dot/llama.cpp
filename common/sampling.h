@@ -91,6 +91,14 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
 
+// tree fork (analysis/07-tree-draft-design.md section 11): the LAST entry of `draft` is the
+// fork leaf (the runner-up at the same position as the second-to-last entry). walks the chain
+// as sample_and_accept_n; at the fork it reuses the last chain row's sample to test the leaf:
+// leaf 1 (draft[fork]) accepted keeps the linear bonus from its own row, otherwise leaf 2
+// (draft[fork + 1]) is accepted when the same sample matches it, with the bonus from its row.
+// `fork` is the draft index of leaf 1 (i.e. the number of chain tokens before the fork).
+std::vector<llama_token> common_sampler_sample_and_accept_n_tree(struct common_sampler * gsmpl, struct llama_context * ctx, const std::vector<int> & idxs, const llama_tokens & draft, int32_t fork, bool grammar_first = false);
+
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 
 // force the reasoning budget sampler (if any) to begin forcing its end sequence now.
