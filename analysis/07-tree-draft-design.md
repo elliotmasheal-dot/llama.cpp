@@ -96,3 +96,7 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 
 - **树行走器已落地（`b396393ba`）**：`common_sampler_sample_and_accept_n_tree`（common/sampling.cpp/h）——按 §11 核实的语义实现：走链 → 复用 `idxs[fork]` 行的首采样检验两叶 → 叶 1 接受取 `idxs[fork+1]` bonus、叶 2 接受取 `idxs[fork+2]` bonus、双叶落空返回链。无调用者（编译即惰性）。
 - **剩余接线**（③号原子单元的最后两块）：server `handle_last_sampled_token` 的影子 seq 行路由 + llama-graph 的 mask 屏蔽兄弟 cell + 调用行走器。mask 改动需先读 mask 填充代码（llama-graph.cpp:630-711）确认按位置比较的可见性规则。
+
+### §13 mask 兄弟屏蔽零改动（读 fill_mask 后的简化）
+
+`fill_mask`（llama-graph.cpp:630-673）的位置可见性规则 = `p0 > p1` 则屏蔽——同位置两行**互相可见**（污染确认）。但同一函数的 decision_group 分支（:652）已实现所需语义：**不同非零组互不可见、与组 0 行互相可见**。→ 叶 1/叶 2 设组 1/组 2 即得树形可见性（两叶都能看到链、互相不可见），**llama-graph 零改动**；组值可在 server 侧对 `batch.tokens[idx].decision_group` 直接赋值（common.h:1157 公有字段）。原子单元从 4 文件缩到 3 文件（speculative.h/.cpp 已落地、sampling.cpp 行走器已落地，剩 server-context.cpp 的影子 seq 路由 + 组赋值 + 行走器调用）。
