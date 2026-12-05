@@ -86,3 +86,8 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 - **mask**：llama-graph 的 mask 填充处为叶 2 的行加"屏蔽叶 1 cell"（树模式输入，env 门控）。
 - **行数**：`n_draft + 1` 行（alt 行）；`spec_i_batch` 与 `GGML_ASSERT(spec_i_batch.size() == n_draft + 1)`（server-context.cpp :4944）相应 +1。
 - **改动文件**：common/speculative.h/.cpp（alt 通道——已落地）、common/sampling.cpp（树行走器）、tools/server/server-context.cpp（行路由 + 行走器调用 + alt 的 spec_prompt/q 配对）、src/llama-graph.cpp（mask 树模式）。验证门：greedy 输出与线性 draft 逐位一致 + LLAMA_SPEC_ACCEPT_TRACE 的接受统计 + ①口径 TG A/B。
+
+### §11 修正（2026-12-05 深读 accept 行走器后）
+
+- **行走器语义核实**：`idxs[0]` = sampled 行、`idxs[i]` = 预测 draft[i] 的行（其输入是前一 token）、末行 = bonus。树形 bonus 结构完整：叶 1 被接受后 bonus = 叶 1 自己的行（idxs[C]）；叶 2 被接受后 bonus = 叶 2 的行（idxs[C+1]）；两叶都被拒则停在 fork。叶 2 的正确性检验复用叶 1 的同一采样（`sample(idxs[C-1]) == B`），无需额外前向。
+- **影子 seq 升级为必需**：checkpoint 的 `PARTIAL_ONLY` 恢复**不重建全注意力层的 KV**（文档 R23：full attention 在该模式下不写）——同位置双叶 cell 在接受后仍互染，position-based seq_rm 会把接受的叶一起删。→ 树形 verify 行必须走 seq_cp 影子序列（接受后 `seq_cp(shadow→main, fork_pos, fork_pos+m)` 把接受范围的 cell 拷回主 seq，再 `seq_rm(shadow, -1, -1)` 整序列清除）；`llama_memory_seq_cp` 的位置区间签名已核实（common/common.cpp:1691）。
