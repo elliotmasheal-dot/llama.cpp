@@ -797,6 +797,20 @@ void common_autotune_apply(common_params & params, llama_example ex) {
             const uint64_t cap = dev_total / 16;
             const uint64_t pool_cap = std::min<uint64_t>((uint64_t) n_ctx / info.indexer_kpool, 16384);
             const uint64_t per_tok  = pool_cap*6 + (uint64_t) std::max<uint32_t>(info.indexer_top_k, 2048)*4 + 64;
+            // PP favors a large ubatch here: with the KV in host-visible memory every prompt
+            // pass uploads every host expert layer once (~14.6 GiB/pass), so doubling the
+            // ubatch halves the upload bytes per token. Measured Qwen4 1M/10k: ub 2048 -> 4096
+            // PP 436 -> 500 with TG unchanged; ub 8192 overruns the device and dies at the
+            // first decode. Only raise when the KV has left device-local memory: at 256K the
+            // larger reserve would displace device-local expert layers, and TG is worth more
+            // than PP there. The cap check below still guards the raise (and Qwen3.6, which
+            // has no indexer layers, is untouched by this branch and OOMs at 4096).
+            const uint64_t kv_bytes = autotune_kv_bytes_split(
+                    info, params.cache_type_k, params.cache_type_v, n_ctx) * n_streams;
+            if (kv_bytes > dev_total / 4 && per_tok * 4096 <= cap) {
+                params.n_ubatch = 4096;
+                params.n_batch  = std::max<uint32_t>(params.n_batch, 4096);
+            }
             while (params.n_ubatch > 64 && per_tok * params.n_ubatch > cap) {
                 params.n_ubatch /= 2;
             }

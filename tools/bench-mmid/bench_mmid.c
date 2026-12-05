@@ -23,6 +23,15 @@ int main(int argc, char ** argv) {
     const int  mb_tot = argc > 2 ? atoi(argv[2]) : 800;   // simulated model size
     const int  batch  = argc > 3 ? atoi(argv[3]) : 4;     // tokens per pass
     const int  pinned = argc > 4 ? atoi(argv[4]) : 0;    // 1: same 8 experts every token/pass
+    // optional argv[5]: weight type name (default q4_k; iq4_nl compares the Qwen4 file)
+    enum ggml_type wtype = GGML_TYPE_Q4_K;
+    if (argc > 5) {
+        if (strcmp(argv[5], "iq4_nl") == 0)       wtype = GGML_TYPE_IQ4_NL;
+        else if (strcmp(argv[5], "iq4_xs") == 0)  wtype = GGML_TYPE_IQ4_XS;
+        else if (strcmp(argv[5], "q5_k") == 0)    wtype = GGML_TYPE_Q5_K;
+        else if (strcmp(argv[5], "q8_0") == 0)    wtype = GGML_TYPE_Q8_0;
+        else if (strcmp(argv[5], "q4_0") == 0)    wtype = GGML_TYPE_Q4_0;
+    }
     const int  n_exp  = 256;
     const int  n_used = 8;
     const int64_t K = 2048, R = 512;   // gate-shaped expert: [K, R, n_exp]
@@ -35,7 +44,7 @@ int main(int argc, char ** argv) {
     char * dummy_buf = (char *) malloc(dummy);
     memset(dummy_buf, 1, dummy);
 
-    const size_t row_bytes = ggml_row_size(GGML_TYPE_Q4_K, K);
+    const size_t row_bytes = ggml_row_size(wtype, K);
     const size_t expert_bytes = row_bytes * R;
     const size_t wbytes = expert_bytes * n_exp;
 
@@ -53,7 +62,7 @@ int main(int argc, char ** argv) {
         }
     }
 
-    struct ggml_tensor * w = ggml_new_tensor_3d(ctx, GGML_TYPE_Q4_K, K, R, n_exp);
+    struct ggml_tensor * w = ggml_new_tensor_3d(ctx, wtype, K, R, n_exp);
     w->data = (void *) wdata;
 
     struct ggml_tensor * x = ggml_new_tensor_3d(ctx, GGML_TYPE_F32, K, n_used, batch);
@@ -124,8 +133,8 @@ int main(int argc, char ** argv) {
 
     // NOTE: the weight bytes actually read are distinct x expert_bytes
     // (4 tokens x 8 slots land on ~30 distinct experts, not 8)
-    fprintf(stderr, "threads=%d batch=%d pinned=%d pass_time=%.3f ms  distinct=%d expert_reads=%.1f MB/pass  rate=%.2f GB/s (weights only)\n",
-            nth, batch, pinned, t_best * 1e3, (int) (bytes_best / expert_bytes), bytes_best / 1e6, bytes_best / t_best / 1e9);
+    fprintf(stderr, "threads=%d batch=%d pinned=%d type=%s pass_time=%.3f ms  distinct=%d expert_reads=%.1f MB/pass  rate=%.2f GB/s (weights only)\n",
+            nth, batch, pinned, ggml_type_name(wtype), t_best * 1e3, (int) (bytes_best / expert_bytes), bytes_best / 1e6, bytes_best / t_best / 1e9);
 
     // per-pass over 30 layers equivalent: report ms/layer too
     fprintf(stderr, "per-layer (8 experts, %d rows, K=%lld): %.3f ms\n", R, (long long) K, t_best * 1e3);

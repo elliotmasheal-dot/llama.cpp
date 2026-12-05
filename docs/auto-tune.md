@@ -29,7 +29,7 @@ makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budge
 | MTP draft + depth | `nextn_predict_layers`, the draft KV/reserve/head bytes, the indexer per-row scan, the expert layer size | device total and free, the expert layer size | 5 at ≤ 8K, 3 above; off when the cost model says the draft displaces more than `~3.5×(1-indexer_share)` expert layers or its KV leaves device-local memory; off with an indexer model when the target is ≥64× the draft window (measured 1M: 19.3 without MTP vs 10.9 with) |
 | draft context ubatch | `n_max` and the number of sequences | — | 8 (or the next power of two above `(n_max+1)×streams`) above 8K; the target ubatch below |
 | draft head copy | output tensor size and type | device memory left by the placement (runtime guard) | — |
-| batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above; an indexer model above 256K sizes the sparse-selection reserve (pool cap) with the ubatch so it stays under 1/16 of the device (2048 at 1M) |
+| batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above; an indexer model above 256K sizes the sparse-selection reserve (pool cap) with the ubatch so it stays under 1/16 of the device — and raises to 4096 when the KV cache is host-visible (1M: measured PP 436 -> 500, TG unchanged; see below) |
 | explicit `-ngl` | file size vs device | device total | `-ngl` ≥ all layers on a model larger than the device is handed back to the fit (see below); `-ncmoe`/`-ot` still win |
 | load mode | file size | device size, host RAM | — |
 | expert placement (`--fit` budget) | expert layer sizes | device free memory | KV + compute + draft state |
@@ -76,6 +76,17 @@ altogether, so the hand-tuned configurations in the plan are unaffected.
 
 At 256K the ubatch stays 2048 and the existing verify cap keeps MTP off; at 128K and below MTP
 stays on (Qwen4 32K measured 25.8 t/s, Qwen4 256K 16.3 t/s unchanged).
+
+**Indexer-model ubatch at 1M.** With the KV in host-visible memory every prompt pass uploads
+every host expert layer once (~14.6 GiB/pass on Qwen4), so the upload bytes per token are what
+caps PP, and doubling the ubatch halves them. Measured Qwen4 1M/10k: ub 2048 -> **4096** gives
+PP 436 -> 500 t/s with TG unchanged (16.6 -> 16.3, within noise); ub 8192 overruns the device and
+dies at the first decode (`ErrorOutOfDeviceMemory`). Qwen3.6 (no indexer layers) OOMs at ub 4096
+and 1M, so the raise is confined to the indexer branch and still guarded by the same reserve cap.
+The raise only applies when the KV has left device-local memory (KV bytes > device/4): at 256K
+the larger reserve would displace device-local expert layers, and TG is worth more than PP there.
+Validated at 512K the same way (A/B, same session): ub 4096 **PP 434.6 / TG 16.42** vs ub 2048
+PP 392.7 / TG 16.69 — PP +11%, TG within noise.
 
 **KV cache (asymmetric K/V).** K and V are quantized separately. K feeds the attention scores
 and is the sensitive half; V is averaged by the softmax and tolerates `q4_0`. Measured on
