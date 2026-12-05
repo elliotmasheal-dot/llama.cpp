@@ -110,3 +110,9 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 ### §15 路线 B 证伪（2026-12-05 会话末）——影子 seq 定为唯一路径
 
 深读 accept 后处理（:5036-5042）与 replay 语义（`server_accept_replay` :77-99 = 下一轮 verify 重放）：叶 2 胜出时其 cell 在 fork_pos+1、被拒叶 1 的 cell 在 fork_pos；`seq_rm(pos_next)` 只清 fork_pos+1 之后——**叶 2 的正确 cell 被删、叶 1 的错误 cell 保留**；下一轮重放在 fork_pos 写新 cell → 同位置双 cell（陈旧 tC + 新 B）互相可见（fill_mask 的 `p0 > p1` 规则），污染不可用位置 seq_rm 消除。统一 KV 无 cell 级删除 API。→ **路线 B 证伪，路线 A（影子 seq）唯一**。实施前提：树形 fork 开启时目标 ctx 需 n_seq_max ≥ 2（auto 的 ctx 创建规则联动——影子 seq 复用 slot.id+1，单 slot 时 n_seq_max 必须为 2，其对 ubatch/放置规则的联动需在 auto 侧评估）。
+
+### §16 树形 fork 前提证伪（2026-12-05 会话末，行走器深读的结论）——①口径该杠杆关闭
+
+线性行走器（`sample_and_accept_n` :698-730）的 bonus 行为：链断在位置 k 时，位置 k 的正确 token 由最后一行**无条件采出并接受**（bonus）——即每个 verify 轮的 mean = E[链接受数] + 1，最后一个位置**从不丢失正确 token**。"1+2" fork 的叶 2（同位置 runner-up）命中当且仅当 bonus 采样等于叶 2——而线性行走器在该情形已把该 token 作为 bonus 接受。**fork 对 mean 的边际增益为零**；它只可能减少被拒后缀行的计算浪费——但被拒行浪费的是计算不是 token，且行数成本（CPU 专家并集 + FA 扫描）不因树形下降。R16"树形提 mean"的前提（被拒分支丢 token）对带 bonus 行的本 fork MTP verify 不成立；现有 MTP 循环的 fuse-catchup 已经实现"从最近验证 token 续链"（跨轮树形等价物）。
+
+**结论**：①口径 TG 50 的"树形 draft"杠杆在 bonus-row verify 结构下无效——已落地 fork 叶（5c30d07c2）与树行走器（b396393ba）保留为惰性代码并在此记录其前提不成立；更深树（k>2 共享计算）同样受行成本与 bonus 结构约束。①口径的剩余杠杆回到：每行 acceptance（draft 质量，模型分布决定）与每行成本（CPU 专家并集带宽墙）——两者均已实测到墙。
