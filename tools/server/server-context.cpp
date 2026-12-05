@@ -46,6 +46,11 @@
 
 constexpr int HTTP_POLLING_SECONDS = 1;
 
+// experimental (default off): fill the draft fork leaf (the sampler's runner-up at the last
+// draft position) so the verify side can verify it as an extra row. the verify wiring is not
+// built yet, so this only fills slot.spec_draft_alt today (see analysis/07-tree-draft-design.md).
+static const bool spec_tree_fork = getenv("LLAMA_SPEC_TREE_FORK") != nullptr;
+
 static common_speculative_output_limits server_output_limits(const common_params & params) {
     if (!params.mmproj.path.empty()) {
         const auto mcaps = mtmd_get_cap_from_file(params.mmproj.path.c_str());
@@ -304,6 +309,9 @@ struct server_slot {
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
+
+    // alternative token at the last draft position (LLAMA_SPEC_TREE_FORK); empty unless filled
+    llama_tokens spec_draft_alt;
     llama_tokens spec_prompt;
     std::vector<int32_t> spec_i_batch;
     common_prompt_checkpoint spec_ckpt;
@@ -449,6 +457,7 @@ struct server_slot {
 
         if (can_speculate()) {
             spec_draft.clear();
+            spec_draft_alt.clear();
             spec_i_batch.clear();
             spec_ckpt.clear();
         }
@@ -3896,6 +3905,7 @@ private:
                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
                             /* .temp     = */ slot.task->params.sampling.temp,
                             /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .result_alt = */ spec_tree_fork ? &slot.spec_draft_alt : nullptr,
                         };
 
                         drafting.push_back(&slot);

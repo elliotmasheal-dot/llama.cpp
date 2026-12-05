@@ -79,6 +79,13 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // alternative token at the last draft position (the sampler's runner-up); optional.
+    // draft-mtp fills it when LLAMA_SPEC_TREE_FORK is on, greedy only: verifying the
+    // runner-up as an extra row gives the last slot a second candidate for one extra
+    // verify row and no extra draft step (see analysis/07-tree-draft-design.md).
+    // kept last so positional initializers in the callers stay valid
+    llama_tokens * result_alt = nullptr;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);

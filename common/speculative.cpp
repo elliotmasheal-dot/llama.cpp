@@ -2371,6 +2371,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
             auto & dp = dparams[seq_id];
 
+            // the fork leaf is only valid for the round that fills it: a round that stops at
+            // p_min (below) never reaches the cap-stop fork, and a stale leaf would pair with
+            // the fresh result
+            if (dp.result_alt) {
+                dp.result_alt->clear();
+            }
+
             if (!dp.drafting) {
                 continue;
             }
@@ -2575,6 +2582,13 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 }
 
                 if (params.n_max <= (int) result.size() || (int) result.size() >= adapt_cap[seq_id]) {
+                    // tree fork: the runner-up at the last position is already in cur_p, so the
+                    // alternative leaf costs no extra draft forward - only one extra verify row
+                    // on the target side (LLAMA_SPEC_TREE_FORK, greedy only; the verify side
+                    // wires it up, see analysis/07-tree-draft-design.md).
+                    if (dp.result_alt && !dp.result_q && cur_p->size > 1 && !dp.result->empty()) {
+                        dp.result_alt->assign(1, cur_p->data[1].id);
+                    }
                     drafting[seq_id] = false;
                     n_drafting--;
                     continue;
