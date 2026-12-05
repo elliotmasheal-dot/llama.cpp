@@ -24,7 +24,7 @@ makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budge
 
 | parameter | model | hardware | context |
 |---|---|---|---|
-| KV cache type | KV elements per token, read from the K/V projection shapes of the attention blocks | device total (`q8` → `q5_1` → `q4_0` until the cache stays below 1/4 of it) | `-c`, number of sequences |
+| KV cache type | K and V elements per token, read from the K/V projection shapes | device total (K = q8_0 → q5_1 → q4_0 while K+V(q4_0) stays below 1/4; host-visible above 7 GiB cap) | `-c`, number of sequences; device-local asymmetric pairs above 64K fall back to q4_0/q4_0 |
 | KV memory | cache bytes from the model shapes | device total (host-visible above 1/4 of it) | `-c`, number of sequences |
 | MTP draft + depth | `nextn_predict_layers`, the draft KV/reserve/head bytes, the indexer per-row scan, the expert layer size | device total and free, the expert layer size | 5 at ≤ 8K, 3 above; off when the cost model says the draft displaces more than `~3.5×(1-indexer_share)` expert layers or its KV leaves device-local memory; off with an indexer model when the target is ≥64× the draft window (measured 1M: 19.3 without MTP vs 10.9 with) |
 | draft context ubatch | `n_max` and the number of sequences | — | 8 (or the next power of two above `(n_max+1)×streams`) above 8K; the target ubatch below |
@@ -70,11 +70,34 @@ altogether, so the hand-tuned configurations in the plan are unaffected.
 At 256K the ubatch stays 2048 and the existing verify cap keeps MTP off; at 128K and below MTP
 stays on (Qwen4 32K measured 25.8 t/s, Qwen4 256K 16.3 t/s unchanged).
 
-**KV cache.** `q8_0` costs ~0.01% perplexity against f16 and halves the cache. A cache larger than
-a quarter of the device is moved to host-visible memory by the runtime, and a host cache costs
-decode bandwidth (~8 ms/round at 256K), so above that threshold the cache is compressed to `q5_1`
-and then `q4_0`. On the reference machine (8 GiB dGPU) a 256K context therefore gets `q4_0`
-(1.5 GiB, PPL +0.15% at the c512 gate); the same context on a 24 GiB device would keep `q8_0`.
+**KV cache (asymmetric K/V).** K and V are quantized separately. K feeds the attention scores
+and is the sensitive half; V is averaged by the softmax and tolerates `q4_0`. Measured on
+Qwen3.6 (PPL; `q8_0/q8_0` = 6.7507 at c512, 4.8838 at c4096):
+
+| K / V | c512 | c4096 |
+|---|---:|---:|
+| q4_0 / q4_0 | 6.7720 (+0.32%) | 4.9160 (+0.66%, fails the 0.5% gate) |
+| q5_1 / q4_0 | 6.7567 (+0.09%) | 4.8940 (+0.21%) |
+| q8_0 / q4_0 | 6.7631 (+0.18%) | 4.8821 (−0.03%) |
+| f16 / q4_0 | — | 4.8900 (+0.13%) |
+| q8_0 / q8_0 | 6.7507 | 4.8838 |
+
+So the tuner spends the budget on K and keeps V at `q4_0`: `q8_0` K whenever the pair stays under
+a quarter of the device (≤64K on 8 GiB), `q5_1` K when only that fits (host-visible caches ≥512K),
+`q4_0` only when nothing better fits. A device-local asymmetric pair costs expert layers in the
+128K–256K band (measured Qwen4 q8/q4 128K −8.5%, q5_1/q4 256K −30%, while the decode kernel itself
+is free: identical TG at a fixed placement), so that band keeps uniform `q4_0` until the fit
+accounts for the mixed-type compute reserve. Host-visible caches keep the asymmetric pair:
+Qwen3.6 1M gets `q5_1/q4` (21.4–22.7 vs 21.7 TG for `q4/q4`); Qwen4 (31.5 GiB of weights) stays
+at `q4_0` there because a 7.05 GiB `q5_1` pair intermittently fails context init
+(`ErrorOutOfDeviceMemory`) while `q4_0` (6.04 GiB) is stable. The host-visible selection keeps
+2.5 GiB of headroom after the weights and caps the allocation itself at 7 GiB (an 8.7 GiB `q8_0`
+K pair at 1M is rejected outright).
+
+The asymmetric cache needed a graph fix: `build_attn_gemm_prefill` truncated the reserve KV with
+**K's** strides applied to V, which is only correct when both use the same type. With mixed types
+it built a view past the V buffer (`GGML_ASSERT` in `ggml_view_impl`, reproduced by PPL at c512).
+Each tensor now uses its own `nb[1]/nb[2]`.
 
 The host-visible decision is made from the first **GPU** layer the cache filter includes. The
 old loop read the device total of the first KV layer, which with back-to-front placement is a CPU

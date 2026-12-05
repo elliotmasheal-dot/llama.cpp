@@ -3193,10 +3193,13 @@ ggml_tensor * llm_graph_context::build_attn_gemm_prefill(
         // always go through a view: during the reserve pass this truncates the KV length to the cap
         // (the reserve graph is never executed), at runtime it is the identity view. doing it on
         // both paths keeps the graph node sequence - and therefore the allocator reservation -
-        // identical between the reserve and the runtime graphs
-        const int64_t nb1 = k->nb[1], nb2 = k->nb[2];
-        k = ggml_view_3d(ctx0, k, hsk, n_kv, nh_kv, nb1, nb2, 0);
-        v = ggml_view_3d(ctx0, v, hsk, n_kv, nh_kv, nb1, nb2, 0);
+        // identical between the reserve and the runtime graphs.
+        // use each tensor's own strides: with an asymmetric K/V quantization (e.g. q8_0 K, q4_0 V)
+        // the row sizes differ, and applying K's nb to V builds a view past the V buffer.
+        const int64_t kb1 = k->nb[1], kb2 = k->nb[2];
+        const int64_t vb1 = v->nb[1], vb2 = v->nb[2];
+        k = ggml_view_3d(ctx0, k, hsk, n_kv, nh_kv, kb1, kb2, 0);
+        v = ggml_view_3d(ctx0, v, v->ne[0], n_kv, nh_kv, vb1, vb2, 0);
     }
 
     GGML_ASSERT(nh % nh_kv == 0);

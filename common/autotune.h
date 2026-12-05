@@ -48,8 +48,12 @@ struct common_autotune_model_info {
     uint64_t expert_layer_bytes     = 0;
     uint64_t expert_layer_bytes_max = 0;
 
-    // per-token KV elements (K + V, summed over the attention blocks), 0 if the layout is unknown
+    // per-token KV elements (K + V, summed over the attention blocks), 0 if the layout is unknown.
+    // the split counts let the tuner spend the budget on K (the quality-sensitive half) and keep
+    // V at a lower precision; they fall back to half of kv_tok_elems when the layout is unknown.
     uint64_t kv_tok_elems = 0;
+    uint64_t kv_k_tok_elems = 0;
+    uint64_t kv_v_tok_elems = 0;
 
     // the MTP blocks: their KV cache and their weights. MTP off skips the weights (load_mtp),
     // so the draft footprint is KV + compute reserve + head copy + these tensors

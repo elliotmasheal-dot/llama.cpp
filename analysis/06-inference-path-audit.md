@@ -36,6 +36,7 @@
 | 2 | 256K 固定缓冲（KV/RS/槽/draft/模型）占 6.7 GiB，只剩 1 个专家层 | **P0** | 40 host 层；verify 一轮 78 splits/75–90 ms，GPU 仅 5–6 ms（7%）；GPU 引擎 28%、CPU 47% | `docs/memory.md`、`src/llama-context.cpp` |
 | 3 | Qwen4 QSA `indexer_sel` 预留 = `n_ctx × n_ubatch`，无 cap | **P0** | reserve 10×1024 MiB mask + 10×512 MiB score → compute **2176 MiB**（Qwen3.6 704）；`-ub 2048→512` TG 16.1→20.0（+24%），`-ub 256`+MTP **27.4（+70%）** | `src/models/qwen4exp.cpp:887-946` |
 | 3b | 1M 索引模型：QSA mask 4 GiB + 窗口 MTP → fit 放 0/42 层 | **P0** | 用户命令 6.8 → **19.55 t/s**；57–84 token PP 3.36 s（16.95 t/s）→ 1.11 s（75.7 t/s）；已修 | `common/autotune.cpp` 两条规则 |
+| 3c | uniform q4 KV 的 c4096 PPL +0.66% 不过门（K 是敏感半） | **P0** | K q8/V q4：c4096 **−0.03%**；c512 +0.18%，均过门。32K Qwen4 27.69、Qwen3.6 36.98；512K Qwen4 20.65；1M Qwen4 17.9–20.0（q4，RAM 边缘）/ Qwen3.6 21.4–22.7（q5_1K/q4V） | `common/autotune.cpp`、`llama-graph.cpp:3197`（异类 crash 修复） |
 | 4 | 长上下文 PP 被融合 `ATTN_PV` 主导（workgroup 饥饿） | **P0** | 40k prompt：ATTN_PV **22.8 s / 85 s GPU 时间（27%）**；PP 首 pass 648 → 18k 477 → 37k 377 → 40k 尾部 ~185 t/s | `ggml-vulkan.cpp:11439`、`attn_pv.comp` |
 | 5 | 非融合 PV 路径（gate 失败/回退）代价 2× | **P1** | `LLAMA_ATTN_PV=0`：d8192 pp2048 **99.98 vs 196.1 t/s** | `src/llama-graph.cpp:3244-3255,3214-3223` |
 | 6 | 解码每轮 78 splits、5357 次 `vk-sync`（~413 ms/128 token） | **P1** | 一轮 75–90 ms 中 copies 28–39 + submit 25–53，GPU 5–6 | `ggml-backend.cpp:2135-2296`、`ggml-vulkan.cpp:14923-15001` |
@@ -216,6 +217,48 @@ fused mask 启用，但它在 1M 是稠密 `[n_kv, n_tokens]`，把 compute 从 
 TG 从 12.2 掉到 **7.3**（ub256）。所以 1M 下正确的形态不是“启用 fused mask”，而是
 “缩小 ubatch + 关闭 MTP + 保持 fused mask 禁用（非 fused 路径在 CPU/host 上更便宜）”。
 真正的解法是让 1M 的 QSA mask 稀疏化/分块，而不是二选一。
+
+### 2.3c K/V 非对称量化：质量回来了，速度没有代价（已实现）
+
+用户指出“KV 都 Q4 会导致质量下降”。实测确认：在 c4096 质量门口径上，**uniform q4_0 是唯一失败的组合**（+0.66%），而它失败的原因在 K，不在 V。
+
+| K / V（Qwen3.6） | c512 PPL | c4096 PPL |
+|---|---:|---:|
+| q4_0 / q4_0 | 6.7720 (+0.32%) | **4.9160 (+0.66%，不过门)** |
+| q5_1 / q4_0 | 6.7567 (+0.09%) | 4.8940 (+0.21%) |
+| q8_0 / q4_0 | 6.7631 (+0.18%) | **4.8821 (−0.03%)** |
+| f16 / q4_0 | — | 4.8900 (+0.13%) |
+| q8_0 / q8_0 | 6.7507 | 4.8838 |
+
+**先修崩溃**：任何 K/V 异类型组合在 c512/c4096 都会触发 `ggml_view_impl` 断言。根因是
+`build_attn_gemm_prefill`（`llama-graph.cpp:3197-3199`）在 truncate KV 时把 **K 的 `nb[1]/nb[2]`
+直接套到 V 上**；同类型时恰好正确，异类型时把 V 的 view 建到缓冲区之外。改为 K/V 各用自己的
+stride（`k->nb` / `v->nb`）后，PPL 与 server 的混合量化全部可用。
+
+**自适应规则**：K 用预算内最高精度、V 固定 `q4_0`。
+- ≤64K：K `q8_0`（device-local）；32K 实测 Qwen4 27.69、Qwen3.6 36.98 t/s，均高于 q4/q4。
+- ≥512K：KV 走 host-visible，按 host 余量选 K（512K → `q8_0`，1M → Qwen3.6 `q5_1`），保留
+  2.5 GiB 余量并把 host-visible 分配上限设为 7 GiB（1M 的 8.7 GiB q8 组合实测
+  `ErrorOutOfDeviceMemory`；Qwen4 31.5 GiB 权重下 7.05 GiB 的 q5 组合偶发 OOM，故回落 q4_0）。
+- **128K–256K 的 device-local 带保留 uniform q4_0**：异类型会多吃 0.3–0.7 GiB，挤掉专家层——
+  实测 Qwen4 128K q8/q4 −8.5%、256K q5/q4 −30%（固定 `-ncmoe` 时两者速度相同，证明是放置而不是
+  attention 内核的问题）。这条带等 fit 把混合类型的 compute 预留算进去后再放开。
+
+**实测结果**（Qwen4 / Qwen3.6，auto，64 token）：
+
+| ctx | Qwen4 | Qwen3.6 | KV |
+|---:|---:|---:|---|
+| 32K | 27.69 | 36.98 | K q8 / V q4 |
+| 128K | 27.29 | — | q4/q4（保护带） |
+| 256K | 16.63 | 29.40 | q4/q4（保护带） |
+| 512K | 20.65 | — | K q8 / V q4 |
+| 1M | 17.9–20.0 | 21.4–22.7 | Qwen4 q4/q4（RAM 边缘）；Qwen3.6 K q5_1 / V q4 |
+
+**质量门**（auto 默认，无显式 `-ctk/-ctv`）：c512 **6.7631**（对 6.7507 +0.18%，过门）；
+c4096 **4.8821**（对 4.8838 −0.03%，过门）。uniform q4 的 c4096 +0.66% 不再出现。
+
+1M 的 Qwen4 仍是 host KV 6.8–7.0 GiB + 31.5 GiB mmap 权重；prompt cache 现在按“权重 + host KV
+之后剩余 RAM − 1 GiB”封顶（1M 实测从 6925 MiB 降到 541 MiB），避免第一次保存把模型页换出。
 
 ### 2.4 长上下文 PP 的主成本是融合 `ATTN_PV`（P0）
 

@@ -182,6 +182,11 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
                 if (pos != std::string::npos && pos + strlen(suffix) == sname.size()) {
                     const int64_t * ne = gguf_get_tensor_ne(gguf_ctx, i);
                     info.kv_tok_elems += (uint64_t) ne[1];
+                    if (strcmp(suffix, ".attn_k.weight") == 0) {
+                        info.kv_k_tok_elems += (uint64_t) ne[1];
+                    } else {
+                        info.kv_v_tok_elems += (uint64_t) ne[1];
+                    }
                     if (mtp) {
                         info.mtp_tok_elems += (uint64_t) ne[1];
                     }
@@ -291,6 +296,34 @@ static uint64_t autotune_kv_bytes(const common_autotune_model_info & info, ggml_
     return (uint64_t) info.kv_tok_elems * size / (uint64_t) blck * n_ctx;
 }
 
+// bytes for one half of the cache at the given type; -1 means "unknown, use half of the total"
+static uint64_t autotune_kv_half_bytes(uint64_t elems, ggml_type type, uint32_t n_ctx) {
+    if (elems == 0 || n_ctx == 0) {
+        return 0;
+    }
+    const int64_t blck = ggml_blck_size(type);
+    const int64_t size = ggml_type_size(type);
+    if (blck <= 0) {
+        return 0;
+    }
+    return elems * (uint64_t) size / (uint64_t) blck * n_ctx;
+}
+
+// KV bytes for an asymmetric K/V cache (K and V can use different types), whole context.
+static uint64_t autotune_kv_bytes_split(
+        const common_autotune_model_info & info, ggml_type type_k, ggml_type type_v, uint32_t n_ctx) {
+    if (info.kv_tok_elems == 0 || n_ctx == 0) {
+        return 0;
+    }
+    if (info.kv_k_tok_elems == 0 && info.kv_v_tok_elems == 0) {
+        // layout unknown: assume an even split
+        return autotune_kv_half_bytes(info.kv_tok_elems / 2, type_k, n_ctx) +
+               autotune_kv_half_bytes(info.kv_tok_elems / 2, type_v, n_ctx);
+    }
+    return autotune_kv_half_bytes(info.kv_k_tok_elems, type_k, n_ctx) +
+           autotune_kv_half_bytes(info.kv_v_tok_elems, type_v, n_ctx);
+}
+
 // --- speculative decoding cost model ---------------------------------------
 //
 // A round without speculation costs V(1) = a + b: a is the fixed part of the round (attention,
@@ -350,7 +383,8 @@ static autotune_mtp_cost autotune_eval_mtp(
         uint32_t n_ctx_target,
         uint32_t n_streams,
         size_t dev_total,
-        ggml_type kv_type,
+        ggml_type kv_type_k,
+        ggml_type kv_type_v,
         uint32_t ub_draft,
         uint64_t head_bytes) {
     autotune_mtp_cost c;
@@ -383,7 +417,7 @@ static autotune_mtp_cost autotune_eval_mtp(
     // speculation loses. When the main KV is host-visible the verify buffers are host too,
     // so the cap does not apply (1M is the regime where the windowed MTP wins).
     if (dev_total > 0) {
-        const uint64_t kv_main = autotune_kv_bytes(info, kv_type, n_ctx_target);
+        const uint64_t kv_main = autotune_kv_bytes_split(info, kv_type_k, kv_type_v, n_ctx_target);
         const bool kv_main_device = kv_main <= dev_total / 4;
         // one 4K-token block of slack keeps the measured-good 128K point inside
         const uint64_t cap_idx  = dev_total / MiB * 16 + 4096; // QSA: ~131K on the reference device
@@ -416,7 +450,7 @@ static autotune_mtp_cost autotune_eval_mtp(
     // indexer per-row bytes versus host-expert per-row bytes. The indexer scan reads the pooled
     // keys of every pool, once per query row, so it is not amortized by a larger verify batch.
     const uint64_t c_idx = (uint64_t) info.indexer_layers * n_pool * info.indexer_head_size *
-        autotune_type_bytes_per_elem(kv_type);
+        autotune_type_bytes_per_elem(kv_type_k);
     const double b_row = (double) info.n_layer * std::max(1, info.n_expert_used) *
         (expert_layer / std::max(1, info.n_expert));
     c.indexer_share = (c_idx + b_row) > 0.0 ? (double) c_idx / ((double) c_idx + b_row) : 0.0;
@@ -453,6 +487,16 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     size_t dev_total = 0;
     size_t dev_free  = 0;
     ggml_backend_dev_t dev = autotune_best_device(&dev_total, &dev_free);
+
+    size_t host_free  = 0;
+    size_t host_total = 0;
+    {
+        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+        if (cpu != nullptr) {
+            ggml_backend_dev_memory(cpu, &host_free, &host_total);
+            (void) host_free; // only the total prices the caches; the free reading is noise at load time
+        }
+    }
 
     const bool ctx_set = params.n_ctx > 0;
     const uint32_t n_ctx = ctx_set ? (uint32_t) params.n_ctx : info.n_ctx_train;
@@ -494,27 +538,71 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     }
 
     // --- KV cache type -----------------------------------------------------
-    // q8_0 is the quality-neutral default (the perplexity difference to f16 is ~0.01%), but a
-    // cache that exceeds a quarter of the device memory is moved to host-visible memory by the
-    // runtime and a host cache costs decode bandwidth (measured ~8 ms/round at 256K). compress
-    // it further (q5_1, then q4_0) only when that would happen: 256K on an 8 GiB device gets
-    // q4_0 (1.5 GiB), the same context on a 24 GiB device keeps q8_0 (2.7 GiB).
+    // K and V are quantized separately. K feeds the attention scores and is the sensitive half;
+    // V is averaged by the softmax and tolerates q4_0. measured on Qwen3.6 (PPL, q8_0/q8_0 =
+    // 4.8838 at c4096, 6.7507 at c512):
+    //   c4096: q4/q4 4.9160 (+0.66%, fails the 0.5% gate), q5_1/q4 4.8940 (+0.21%),
+    //          q8_0/q4 4.8821 (-0.03%), f16/q4 4.8900 (+0.13%), q8_0/q8_0 4.8838
+    //   c512:  q4/q4 +0.32%, q5_1/q4 +0.09%, q8_0/q4 +0.18%
+    // so spend the budget on K and keep V at q4_0. stay device-local (under 1/4 of the device)
+    // when possible; otherwise spend the host RAM left by the weights on K.
     if (params.cache_type_k == GGML_TYPE_F16 && params.cache_type_v == GGML_TYPE_F16) {
-        ggml_type type = GGML_TYPE_Q8_0;
-        if (ctx_set && info.kv_tok_elems > 0 && dev_total > 0) {
-            const uint64_t budget = dev_total / 4;
-            const ggml_type candidates[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0 };
-            for (ggml_type cand : candidates) {
-                type = cand;
-                if (autotune_kv_bytes(info, cand, n_ctx) * n_streams <= budget) {
-                    break;
+        const ggml_type v_type = GGML_TYPE_Q4_0;
+        const ggml_type k_candidates[] = { GGML_TYPE_Q8_0, GGML_TYPE_Q5_1, GGML_TYPE_Q4_0 };
+        ggml_type k_type   = GGML_TYPE_Q4_0;
+        uint64_t  kv_bytes = 0;
+        bool      chosen   = false;
+        if (ctx_set && info.kv_tok_elems > 0) {
+            if (dev_total > 0) {
+                const uint64_t dev_budget = dev_total / 4;
+                for (ggml_type cand : k_candidates) {
+                    const uint64_t bytes = autotune_kv_bytes_split(info, cand, v_type, n_ctx) * n_streams;
+                    if (bytes <= dev_budget) {
+                        k_type = cand; kv_bytes = bytes; chosen = true; break;
+                    }
                 }
             }
+            if (!chosen && host_total > 0 && info.file_bytes > 0) {
+                // the cache is host-visible: keep the RAM left by the weights for the page cache
+                // and the runtime/compute. 2.5 GiB is what the WDDM candidate list needs on this
+                // machine: Qwen4-35B (31.5 GiB of weights) at 1M with a 7.05 GiB q5_1-K pair
+                // intermittently failed context init (vk::Queue::submit: ErrorOutOfDeviceMemory),
+                // while q4_0 (6.04 GiB) is stable; Qwen3.6-35B (21.3 GiB) keeps q5_1 at 1M.
+                // also cap the host-visible allocation itself: an 8.7 GiB q8_0-K pair at 1M is
+                // rejected outright.
+                const uint64_t reserve = 2560ull * MiB;
+                const uint64_t host_budget = host_total > info.file_bytes + reserve
+                    ? host_total - info.file_bytes - reserve : 0;
+                const uint64_t host_kv_cap = 7ull * 1024 * MiB;
+                for (ggml_type cand : k_candidates) {
+                    const uint64_t bytes = autotune_kv_bytes_split(info, cand, v_type, n_ctx) * n_streams;
+                    if (bytes <= host_budget && (bytes <= host_kv_cap || cand == GGML_TYPE_Q4_0)) {
+                        k_type = cand; kv_bytes = bytes; chosen = true; break;
+                    }
+                }
+            }
+            if (!chosen) {
+                kv_bytes = autotune_kv_bytes_split(info, k_type, v_type, n_ctx) * n_streams;
+            }
+        } else {
+            k_type   = GGML_TYPE_Q8_0;
+            kv_bytes = autotune_kv_bytes_split(info, k_type, v_type, n_ctx) * n_streams;
         }
-        params.cache_type_k = type;
-        params.cache_type_v = type;
-        LOG_INF("%s: KV cache %s (%.0f MiB at ctx %u x %u seqs)\n", __func__, ggml_type_name(type),
-                autotune_kv_bytes(info, type, n_ctx) * n_streams / (double) MiB, n_ctx, n_streams);
+        // a device-local asymmetric cache pays for its extra K bytes with expert layers:
+        // measured Qwen4 q8/q4 at 128K -8.5% and q5_1/q4 at 256K -30% vs q4/q4, while the decode
+        // kernel itself is free (same TG at a fixed placement, 256K). at short context the extra
+        // bytes are negligible and q8/q4 was +6% (32K). keep uniform q4_0 in the 128K..256K band
+        // until the fit accounts for the mixed-type compute reserve; host-visible caches (very
+        // long context) keep the asymmetric pair (measured free at 1M).
+        if (chosen && ctx_set && n_ctx > 65536 && dev_total > 0 &&
+                kv_bytes <= dev_total / 4) {
+            k_type   = GGML_TYPE_Q4_0;
+            kv_bytes = autotune_kv_bytes_split(info, k_type, v_type, n_ctx) * n_streams;
+        }
+        params.cache_type_k = k_type;
+        params.cache_type_v = v_type;
+        LOG_INF("%s: KV cache K %s / V %s (%.0f MiB at ctx %u x %u seqs)\n", __func__,
+                ggml_type_name(k_type), ggml_type_name(v_type), kv_bytes / (double) MiB, n_ctx, n_streams);
     }
 
     // --- multimodal projector placement ------------------------------------
@@ -527,7 +615,7 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     // the KV cache is a good proxy for how much of the device is left for the projector;
     // above ~5% of the device the expert layers win. explicit flags always win.
     if (autotune_has_vision(params) && !params.mmproj_offload_explicit && host_experts) {
-        const uint64_t kv_bytes = autotune_kv_bytes(info, params.cache_type_k, n_ctx) * n_streams;
+        const uint64_t kv_bytes = autotune_kv_bytes_split(info, params.cache_type_k, params.cache_type_v, n_ctx) * n_streams;
         if (kv_bytes > 0 && kv_bytes * 20 > dev_total) {
             params.mmproj_use_gpu = false;
             params.mmproj_device  = nullptr;
@@ -576,7 +664,7 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         const uint32_t n_ctx_draft = win > 0 && (uint32_t) win < n_ctx ? (uint32_t) win : n_ctx;
 
         const autotune_mtp_cost cost = autotune_eval_mtp(info, n_ctx_draft, n_ctx, n_streams, dev_total,
-                params.cache_type_k, ub_draft, head_bytes);
+                params.cache_type_k, params.cache_type_v, ub_draft, head_bytes);
 
         LOG_INF("%s: MTP cost model: draft %.0f MiB (KV %.0f at window %u + indexer KV %.0f + reserve %.0f + "
                 "head %.0f + NextN weights %.0f), displaces %.1f expert layers (%.0f MiB each), "
@@ -675,16 +763,6 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         }
     }
 
-    size_t host_free  = 0;
-    size_t host_total = 0;
-    {
-        ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
-        if (cpu != nullptr) {
-            ggml_backend_dev_memory(cpu, &host_free, &host_total);
-            (void) host_free; // only the total prices the caches; the free reading is noise at load time
-        }
-    }
-
     // --- host prompt-memory budgets -----------------------------------------
     // the server keeps two RAM caches next to the model: the context checkpoints of each slot and
     // the prompt cache. both default to a size picked for a machine with more RAM to spare than a
@@ -706,12 +784,25 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         if (!params.cache_ram_explicit && params.cache_ram_mib > 0) {
             // the cache is only useful if it can hold at least one full state (the KV of the whole
             // context, its draft state and its own checkpoints); a smaller budget evicts every entry
-            const uint64_t one_state_mib =
-                autotune_kv_bytes(info, params.cache_type_k, n_ctx) * n_streams / MiB +
-                (uint64_t) params.ctx_checkpoint_mib + 256;
+            const uint64_t kv_mib = autotune_kv_bytes_split(
+                    info, params.cache_type_k, params.cache_type_v, n_ctx) * n_streams / MiB;
+            const uint64_t one_state_mib = kv_mib + (uint64_t) params.ctx_checkpoint_mib + 256;
             int32_t budget = (int32_t) std::clamp<size_t>(host_total / (16 * MiB), 512, 8192);
             if ((uint64_t) budget < one_state_mib && one_state_mib < 8192) {
                 budget = (int32_t) one_state_mib;
+            }
+            // on a RAM-tight machine (the weights are already mmap'd and a long context moved the
+            // KV to host-visible memory) an unbounded prompt cache evicts the model's own page
+            // cache on the first save. leave 1 GiB of headroom after weights + host KV.
+            if (info.file_bytes > 0) {
+                const uint64_t used_mib = info.file_bytes / MiB + kv_mib;
+                const uint64_t room = host_total / MiB > used_mib + 1024
+                    ? host_total / MiB - used_mib - 1024 : 0;
+                if ((uint64_t) budget > room) {
+                    budget = room < 256 ? 0 : (int32_t) room;
+                    LOG_INF("%s: prompt cache capped to %d MiB by host RAM (weights + host KV "
+                            "leave %" PRIu64 " MiB)\n", __func__, budget, room);
+                }
             }
             if (budget < params.cache_ram_mib) {
                 params.cache_ram_mib = budget;
