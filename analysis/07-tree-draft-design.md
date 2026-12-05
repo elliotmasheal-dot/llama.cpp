@@ -106,3 +106,7 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 **A. 影子 seq（§9/§11）**：叶行走 seq_id_slot+N 的影子序列（seq_cp 前缀 + 决策组），接受后 `seq_cp(shadow→main, fork_pos, fork_pos+m)` 拷回 + `seq_rm(shadow)` 整清。零 replay 税；前提 = 目标 ctx 的 n_seq_max 有富余 seq id（单 slot 时 n_seq_max=1，需 ctx 以 n_seq_max≥2 创建或复用 draft 的 seq 语义）。
 **B. 同 seq 不同位置编码**：叶 2 放 fork_pos+1 + 决策组（组内互不可见）+ 叶 2 胜出或叶 1 胜出时**强制走 replay 路径**（`spec_is_replay = true`，checkpoint restore + 重放已接受 token → 叶 cell 在正确位置重建、越界 cell 被 seq_rm 清理）。复用全部现有机制，但每 fork 轮付 replay 税（实测 checkpoint restore 15-33 ms/个 + 重放），fork 命中率需 >~60% 才可能净赚；优点 = 无 seq id 约束、改动面最小。
 **选择依据（待实测）**：先测 B（改动最小、全复用），若 replay 税吃掉收益再上 A。B 的验证门：greedy 输出与线性逐位一致（叶 1 命中路径 = 线性 bonus 结构不变）+ ①口径 TG A/B + `LLAMA_SPEC_ACCEPT_TRACE` 的接受统计。
+
+### §15 路线 B 证伪（2026-12-05 会话末）——影子 seq 定为唯一路径
+
+深读 accept 后处理（:5036-5042）与 replay 语义（`server_accept_replay` :77-99 = 下一轮 verify 重放）：叶 2 胜出时其 cell 在 fork_pos+1、被拒叶 1 的 cell 在 fork_pos；`seq_rm(pos_next)` 只清 fork_pos+1 之后——**叶 2 的正确 cell 被删、叶 1 的错误 cell 保留**；下一轮重放在 fork_pos 写新 cell → 同位置双 cell（陈旧 tC + 新 B）互相可见（fill_mask 的 `p0 > p1` 规则），污染不可用位置 seq_rm 消除。统一 KV 无 cell 级删除 API。→ **路线 B 证伪，路线 A（影子 seq）唯一**。实施前提：树形 fork 开启时目标 ctx 需 n_seq_max ≥ 2（auto 的 ctx 创建规则联动——影子 seq 复用 slot.id+1，单 slot 时 n_seq_max 必须为 2，其对 ubatch/放置规则的联动需在 auto 侧评估）。
