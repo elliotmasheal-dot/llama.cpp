@@ -30,6 +30,7 @@ makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budge
 | draft context ubatch | `n_max` and the number of sequences | — | 8 (or the next power of two above `(n_max+1)×streams`) above 8K; the target ubatch below |
 | draft head copy | output tensor size and type | device memory left by the placement (runtime guard) | — |
 | batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above |
+| explicit `-ngl` | file size vs device | device total | `-ngl` ≥ all layers on a model larger than the device is handed back to the fit (see below); `-ncmoe`/`-ot` still win |
 | load mode | file size | device size, host RAM | — |
 | expert placement (`--fit` budget) | expert layer sizes | device free memory | KV + compute + draft state |
 | CPU router | expert count | — | enabled above 8K |
@@ -43,6 +44,16 @@ The full measured model is in [optimization-plan.md](optimization-plan.md); this
 the rules and the numbers behind them.
 
 ## The rules and the measurements behind them
+
+**Explicit `-ngl`.** `-ngl 99` is the common "put everything on the GPU" spelling, but the fit
+aborts whenever `n_gpu_layers` differs from its default (`common/fit.cpp`), and the loader then
+places the whole file on the device. On a 21–31 GiB model and an 8 GiB device that is WDDM paging,
+not GPU compute: measured Qwen3.6-35B at 256K **27.6 → 6.7 t/s** (Qwen4 16.1 → 5.4), with the GPU
+engine reporting 96–98% busy. `--auto-tune` therefore treats `-ngl` ≥ all layers as the loader
+default (fit decides the expert placement) when the model is larger than the device, and logs a
+warning. Measured after the change: Qwen3.6 256K **29.2 t/s**, Qwen4 256K **17.4 t/s** with the
+same command. A smaller explicit `-ngl` is still honoured, and `-ncmoe`/`-ot` disable auto-tune
+altogether, so the hand-tuned configurations in the plan are unaffected.
 
 **KV cache.** `q8_0` costs ~0.01% perplexity against f16 and halves the cache. A cache larger than
 a quarter of the device is moved to host-visible memory by the runtime, and a host cache costs

@@ -460,6 +460,19 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     const bool host_experts = dev_total > 0 && info.file_bytes > dev_total;
     params.auto_tune_host_experts = host_experts;
 
+    // an explicit -ngl that asks for every layer defeats the fit: common_fit_params aborts when
+    // mparams->n_gpu_layers differs from its default (common/fit.cpp), and the loader then places
+    // the whole model on the device. on a model larger than the device that is WDDM paging:
+    // measured Qwen3.6-35B 256K TG 27.6 -> 6.7 t/s and Qwen4-35B 16.1 -> 5.4 t/s with -ngl 99.
+    // "all layers" means the same thing as the loader default, so let the fit decide the expert
+    // placement instead. an explicit -ncmoe/-ot still wins: it returns early above.
+    if (host_experts && (params.n_gpu_layers >= (int32_t) info.n_block || params.n_gpu_layers <= -2)) {
+        LOG_WRN("%s: -ngl %d asks for all %d layers but the model (%zu MiB) is larger than the device "
+                "(%zu MiB); letting --fit place the expert layers instead of paging the whole model\n",
+                __func__, params.n_gpu_layers, info.n_block, info.file_bytes / MiB, dev_total / MiB);
+        params.n_gpu_layers = -1;
+    }
+
     // --- server slots ------------------------------------------------------
     // with host experts the per-slot contexts compete for the device compute buffers. on the
     // reference 8 GiB device at 256K the default 4 unified slots cost ~25% TG and ~25% PP
