@@ -73,3 +73,8 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 服务端 verify 批把 sampled + draft tokens 按**顺序位置**线性添加（`batch.add(tok, pos0++)`）。树形叶 2 与叶 1 在同一 fork 位置：两行会在 KV cache 写入**同位置的两个 cell**，dense/因果 mask 按 cell 索引可以互相屏蔽，但**接受后的清理无法用 position-based `seq_rm` 区分同位置的两个 cell**——拒绝叶会连带删除正确叶。且位置失序会破坏 `prompt.tokens.pos_next()` 的簿记。
 
 **修正方案（verify-on-shadow-seq）**：树形 verify 行加到一个 seq_cp 出来的影子序列上（前缀 KV 复制一次），行 mask = 完整祖先链；verify 图完成后按 accept 遍历结果把接受的 token **线性追加回主 seq**（正常位置），然后 `seq_rm` 整个影子。这与 draft ctx 的窗口回滚（`memory_seq_rm`，R22 已有）同机制，不触碰主 seq 的位置簿记。成本：影子 seq 的行数 KV（≤树节点数 cell）+ 一次前缀 seq_cp。
+
+## 10. 实施状态（2026-12-05 会话更新）
+
+- **已落地（`5c30d07c2`）**：draft fork 叶脚手架——draft-mtp 在链到达 cap 时把采样器 runner-up 记入可选的 `result_alt` 通道（"1+2" 分叉零额外 draft 成本）；server 侧 `LLAMA_SPEC_TREE_FORK` 门控接线到 `slot.spec_draft_alt`（置于 struct 末尾以保持既有位置初始化器有效）；每轮开始清空 alt 缓冲防 p_min 早退残留。**verify 侧未接线**：env 开启时叶被计算但未消费（Qwen4 32K A/B：off 24.9 / on 25.6，噪声内一致；默认路径逐位不变）。
+- **下一步（verify 接线，按 §9 影子 seq 方案）**：server-context.cpp `handle_last_sampled_token`(:646) 的树形行路由 + llama-graph 的祖先 mask 模式 + accept 遍历两叶行 + `n_max+1` 行数上限放宽。Qwen4 的 QSA 同位置 cell 需先验证池索引行为（kpool 按位置聚合——同位置两 cell 是否互染）。
