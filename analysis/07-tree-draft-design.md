@@ -100,3 +100,9 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 ### §13 mask 兄弟屏蔽零改动（读 fill_mask 后的简化）
 
 `fill_mask`（llama-graph.cpp:630-673）的位置可见性规则 = `p0 > p1` 则屏蔽——同位置两行**互相可见**（污染确认）。但同一函数的 decision_group 分支（:652）已实现所需语义：**不同非零组互不可见、与组 0 行互相可见**。→ 叶 1/叶 2 设组 1/组 2 即得树形可见性（两叶都能看到链、互相不可见），**llama-graph 零改动**；组值可在 server 侧对 `batch.tokens[idx].decision_group` 直接赋值（common.h:1157 公有字段）。原子单元从 4 文件缩到 3 文件（speculative.h/.cpp 已落地、sampling.cpp 行走器已落地，剩 server-context.cpp 的影子 seq 路由 + 组赋值 + 行走器调用）。
+
+### §14 剩余路由的两条路（2026-12-05 会话末的机制权衡记录）
+
+**A. 影子 seq（§9/§11）**：叶行走 seq_id_slot+N 的影子序列（seq_cp 前缀 + 决策组），接受后 `seq_cp(shadow→main, fork_pos, fork_pos+m)` 拷回 + `seq_rm(shadow)` 整清。零 replay 税；前提 = 目标 ctx 的 n_seq_max 有富余 seq id（单 slot 时 n_seq_max=1，需 ctx 以 n_seq_max≥2 创建或复用 draft 的 seq 语义）。
+**B. 同 seq 不同位置编码**：叶 2 放 fork_pos+1 + 决策组（组内互不可见）+ 叶 2 胜出或叶 1 胜出时**强制走 replay 路径**（`spec_is_replay = true`，checkpoint restore + 重放已接受 token → 叶 cell 在正确位置重建、越界 cell 被 seq_rm 清理）。复用全部现有机制，但每 fork 轮付 replay 税（实测 checkpoint restore 15-33 ms/个 + 重放），fork 命中率需 >~60% 才可能净赚；优点 = 无 seq id 约束、改动面最小。
+**选择依据（待实测）**：先测 B（改动最小、全复用），若 replay 税吃掉收益再上 A。B 的验证门：greedy 输出与线性逐位一致（叶 1 命中路径 = 线性 bonus 结构不变）+ ①口径 TG A/B + `LLAMA_SPEC_ACCEPT_TRACE` 的接受统计。
