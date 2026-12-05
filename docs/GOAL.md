@@ -19,6 +19,27 @@ expert placement and caching, scheduling, cache management, and decoding
 strategy. This is a direction and a goal, not a claim that any particular
 speedup has already been reached.
 
+The core contradiction (TRIZ lens): **small device VRAM vs. the large
+resource footprint of large models**. The core need: run bigger, smarter
+models faster and with fewer resources on small VRAM. Every optimization is an
+attempt to resolve this contradiction without adding hardware, and first
+principles - what bytes must move, where, and why - decide the argument.
+
+## Target workload
+
+- Runtime: a single binary with exactly two backends, Vulkan (GPU) and CPU,
+  running MoE models from GGUF files.
+- Final usage: `llama-cli` / `llama-server` invoked with only `-m` (model),
+  `-c` (context), and `-at` (auto-tune). The runtime derives everything else
+  from the model and the hardware and reaches the best performance those
+  inputs allow. Manual flags exist for development; they are never part of
+  the user contract.
+- Test models: the Qwen4 and Qwen3.6 generations (both are available for
+  benchmarking on the reference machine).
+- Vision input through mmproj is in scope but not the first priority.
+- Target metric: hardware-limit PP (prompt processing) and TG (token
+  generation) throughput, without quality loss (PPL gate as in AGENTS.md).
+
 ## Scope
 
 - MoE model architectures only, loaded from GGUF files.
@@ -60,6 +81,27 @@ speedup has already been reached.
   solves all of it.
 - Measure. Changes are justified with measurements, not assumptions. No
   performance numbers are promised without a benchmark behind them.
+- Build on existing work. Before implementing an algorithm, check how other
+  open-source projects solve the same problem. Someone may already have a
+  better-tested implementation - reuse or adapt it instead of inventing a
+  worse one.
+- No rejection is final. A theoretically better scheme stays on the table.
+  Something measured negative earlier may win under a new scheme, because the
+  codebase, the models, or the hardware have moved since. Entries in
+  `docs/optimization-plan.md` are "rejected under these conditions", not
+  "impossible"; re-evaluate when those conditions change.
+- The formula leads, measurement refines. Optimization starts from the core
+  cost/memory formula - what bytes move, where, at what cost. Benchmark data
+  is used to correct and refine the formula. Do not bend the formula into a
+  curve fit of one machine's measurements; when measurement and formula
+  disagree, first find out why before trusting either.
+- Fewer resources at equal performance is also a gain. Memory or bandwidth
+  saved is budget for more context, more GPU layers, or a bigger model - the
+  real currency on small-VRAM devices.
+- Never starve the system. No optimization or configuration may exceed the
+  machine's existing resources to the point of swapping or freezing. A config
+  that only works when nothing else runs is not acceptable; degrade
+  gracefully before overflow.
 - Stay close to upstream. VulkanLlama is a fork of
   [llama.cpp](https://github.com/ggml-org/llama.cpp); shared code and file
   formats are kept compatible where the goal allows it.
