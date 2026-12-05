@@ -35,6 +35,7 @@
 | 1 | 显式 `-ngl`（含 U I 默认 99）使 fit 中止，模型整体超配到 8 GiB 卡 | **P0** | Qwen3.6 27.65 → **6.71 t/s**；Qwen4 16.1 → **5.42 t/s**；prompt 237→748 ms | `common/fit.cpp:583`、`common/common.cpp:1290` |
 | 2 | 256K 固定缓冲（KV/RS/槽/draft/模型）占 6.7 GiB，只剩 1 个专家层 | **P0** | 40 host 层；verify 一轮 78 splits/75–90 ms，GPU 仅 5–6 ms（7%）；GPU 引擎 28%、CPU 47% | `docs/memory.md`、`src/llama-context.cpp` |
 | 3 | Qwen4 QSA `indexer_sel` 预留 = `n_ctx × n_ubatch`，无 cap | **P0** | reserve 10×1024 MiB mask + 10×512 MiB score → compute **2176 MiB**（Qwen3.6 704）；`-ub 2048→512` TG 16.1→20.0（+24%），`-ub 256`+MTP **27.4（+70%）** | `src/models/qwen4exp.cpp:887-946` |
+| 3b | 1M 索引模型：QSA mask 4 GiB + 窗口 MTP → fit 放 0/42 层 | **P0** | 用户命令 6.8 → **19.55 t/s**；57–84 token PP 3.36 s（16.95 t/s）→ 1.11 s（75.7 t/s）；已修 | `common/autotune.cpp` 两条规则 |
 | 4 | 长上下文 PP 被融合 `ATTN_PV` 主导（workgroup 饥饿） | **P0** | 40k prompt：ATTN_PV **22.8 s / 85 s GPU 时间（27%）**；PP 首 pass 648 → 18k 477 → 37k 377 → 40k 尾部 ~185 t/s | `ggml-vulkan.cpp:11439`、`attn_pv.comp` |
 | 5 | 非融合 PV 路径（gate 失败/回退）代价 2× | **P1** | `LLAMA_ATTN_PV=0`：d8192 pp2048 **99.98 vs 196.1 t/s** | `src/llama-graph.cpp:3244-3255,3214-3223` |
 | 6 | 解码每轮 78 splits、5357 次 `vk-sync`（~413 ms/128 token） | **P1** | 一轮 75–90 ms 中 copies 28–39 + submit 25–53，GPU 5–6 | `ggml-backend.cpp:2135-2296`、`ggml-vulkan.cpp:14923-15001` |
@@ -172,6 +173,49 @@ common_autotune_fit_post: 37 host-expert layers run their router on the CPU
 **修复方向**：给 QSA reserve 加与 GEMM 路径同类的 cap（例如按 `LLAMA_KV_RESERVE_CAP` 或 `min(n_ctx, 16384)` 建 `sel`），运行时超出由 gallocr grow（需 A/B 验证不会重复 re-pack）；或把 `sel` 做成稀疏索引（文档 R22 ③ 说后端 FA 已有 sparse 路径）。验证：compute buffer ≤ ~800 MiB、同 ub 下 host 层数下降、PPL 不变、PP 不退化。
 
 ---
+
+### 2.3b 1M 上下文：自适应把整个模型放回 CPU（已修）
+
+用户的实际命令只有 `-m Qwen4 -c 1000000 -at on`。复现结果（未加任何额外参数）：
+
+- fit 最终 `offloaded 0/42 layers to GPU`，**整个 31.5 GiB 模型在 CPU**；日志：
+  `projected to use 27413 MiB of device memory vs. 7378 MiB`。
+- 57 token 的 prompt 用 3.36 s（16.95 t/s），TG **6.4–6.8 t/s**（`srv` 日志的 `tg`）。
+- 原因链：
+  1. QSA 的 `indexer_sel` 是 `[n_ctx, n_ubatch]` f16，1M×2048×2 = **4 GiB/层**；fit 的
+     compute 预留直接吃掉设备（`Vulkan1 compute 3789 MiB`，`Vulkan_Host compute 6933 MiB`）；
+  2. 设备放不下任何整层后，`resolve_fused_ops` 看到“layer 3（host-expert 层的主设备是 CPU）
+     与 fused top-k mask（落在 Vulkan1）不一致”，把 **fused QSA mask 全模型禁用**，回退到
+     `mask_all + set_rows + cont` 的更大路径；
+  3. MTP 的 cost model 因为 `indexer_share=0.00`（`n_pool` 用草稿窗口 8192 算，而不是目标 1M）
+     判定 “verify ok”，于是 1M 仍开 MTP；实测 draft step 从 32K 的 5 ms 涨到 **16–22 ms**，
+     且 verify 行要付 1M 的 QSA 扫描。
+
+**修复（两个纯策略规则，`common/autotune.cpp`）**：
+
+- 索引模型且 `n_ctx > 262144`：把 `n_ubatch` 折半，直到 `n_ctx × n_ubatch × 2 ≤ device/16`
+  （1M → 256）。实测 ub512/1024/2048 在 1M 关闭 MTP 时直接 `ErrorOutOfDeviceMemory`，ub256 可启动。
+- 索引模型且 `n_ctx_target ≥ 64 × n_ctx_draft`（窗口 8192）：标记 `verify_window_limited`，
+  默认关闭 MTP（可用 `--spec-type draft-mtp` 强制）。
+
+**修复后同一命令**（1M，5-token prompt，64 token，默认 cache）：
+
+| 指标 | 修前 | 修后 |
+|---|---:|---:|
+| TG | 6.8（用户日志）/ 9.3（本次） | **19.55 t/s** |
+| 57–84 token prompt | 3.36 s（16.95 t/s） | **1.11 s（75.7 t/s）** |
+| GPU 层数 | 0/42 | 8/42（34 host-expert 层） |
+| MTP | 开（draft step 16–22 ms） | 关 |
+
+1M 的稳态设备画像：`adapter dedicated 7.64 GiB`、`shared 22.9 GiB`、GPU compute 20%、
+copy 引擎 60%（host-visible KV 走 PCIe）、进程 WS 22.7 GiB。这是 1M/8 GiB 的物理代价：
+6 GiB KV 在 host、34 层专家在 host；再往上只能靠稀疏 mask/更小的 KV，不能靠调参。
+
+**被否决的方向（实测）**：把 fused top-k mask 的 probe 修成“host-expert 层不算 mismatch”后，
+fused mask 启用，但它在 1M 是稠密 `[n_kv, n_tokens]`，把 compute 从 ~1.8 GiB 推高并挤掉更多层，
+TG 从 12.2 掉到 **7.3**（ub256）。所以 1M 下正确的形态不是“启用 fused mask”，而是
+“缩小 ubatch + 关闭 MTP + 保持 fused mask 禁用（非 fused 路径在 CPU/host 上更便宜）”。
+真正的解法是让 1M 的 QSA mask 稀疏化/分块，而不是二选一。
 
 ### 2.4 长上下文 PP 的主成本是融合 `ATTN_PV`（P0）
 
@@ -315,7 +359,8 @@ llama_state_seq_get_data_ext: synchronize = 0.94 ms, state_seq_get_data = 16.18 
 
 | 优先级 | 改动 | 预期收益 | 风险/验证 |
 |---|---|---|---|
-| P0-1 | fit 在显式 `-ngl` 下仍拟合专家放置（或 autotune 检测超配并强制 partial layers） | 4–5× TG（6.7→27.6 / 5.4→16+） | 低；改 `common/fit.cpp` 的 abort 分支，A/B 同命令；PPL 不变 |
+| P0-1 | fit 在显式 `-ngl` 下仍拟合专家放置（或 autotune 检测超配并强制 partial layers） | 4–5× TG（6.7→27.6 / 5.4→16+） | **已实现并验证**（§2.1） |
+| P0-1b | 1M 索引模型：ubatch cap（mask ≤ device/16）+ 窗口 MTP 关闭 | 6.8→19.6 t/s，PP 3× | **已实现并验证**（§2.3b）；128K/256K/32K 回归不变 |
 | P0-2 | QSA `sel` reserve 加 cap（或按实际 prompt 上限） | Qwen4 256K TG +24–70% | 中；需验证长 prompt 首次 ubatch 不反复 realloc（参考 LLAMA_KV_RESERVE_CAP 的教训） |
 | P0-3 | 融合 PV 的 KV split / 增大 grid | 40k PP 的 27% 项；PP 有望 +15–25% | 中；`test-backend-ops perf` + PPL 逐位 |
 | P1-1 | CPU→GPU 交接强制走 event 路径；采样/ logits 用 pinned/async | 解码 ~3–5 ms/token（5–10%） | 中；R16 已有 event 基础设施，补 `use_events` 条件 |

@@ -26,10 +26,10 @@ makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budge
 |---|---|---|---|
 | KV cache type | KV elements per token, read from the K/V projection shapes of the attention blocks | device total (`q8` → `q5_1` → `q4_0` until the cache stays below 1/4 of it) | `-c`, number of sequences |
 | KV memory | cache bytes from the model shapes | device total (host-visible above 1/4 of it) | `-c`, number of sequences |
-| MTP draft + depth | `nextn_predict_layers`, the draft KV/reserve/head bytes, the indexer per-row scan, the expert layer size | device total and free, the expert layer size | 5 at ≤ 8K, 3 above; off when the cost model says the draft displaces more than `~3.5×(1-indexer_share)` expert layers or its KV leaves device-local memory |
+| MTP draft + depth | `nextn_predict_layers`, the draft KV/reserve/head bytes, the indexer per-row scan, the expert layer size | device total and free, the expert layer size | 5 at ≤ 8K, 3 above; off when the cost model says the draft displaces more than `~3.5×(1-indexer_share)` expert layers or its KV leaves device-local memory; off with an indexer model when the target is ≥64× the draft window (measured 1M: 19.3 without MTP vs 10.9 with) |
 | draft context ubatch | `n_max` and the number of sequences | — | 8 (or the next power of two above `(n_max+1)×streams`) above 8K; the target ubatch below |
 | draft head copy | output tensor size and type | device memory left by the placement (runtime guard) | — |
-| batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above |
+| batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above; an indexer model above 256K caps the ubatch so the `[n_ctx, n_ubatch]` QSA mask stays under 1/16 of the device |
 | explicit `-ngl` | file size vs device | device total | `-ngl` ≥ all layers on a model larger than the device is handed back to the fit (see below); `-ncmoe`/`-ot` still win |
 | load mode | file size | device size, host RAM | — |
 | expert placement (`--fit` budget) | expert layer sizes | device free memory | KV + compute + draft state |
@@ -54,6 +54,21 @@ default (fit decides the expert placement) when the model is larger than the dev
 warning. Measured after the change: Qwen3.6 256K **29.2 t/s**, Qwen4 256K **17.4 t/s** with the
 same command. A smaller explicit `-ngl` is still honoured, and `-ncmoe`/`-ot` disable auto-tune
 altogether, so the hand-tuned configurations in the plan are unaffected.
+
+**Indexer models at 1M.** Two decisions were wrong for Qwen4 with only `-m` and `-c 1000000`:
+
+- the QSA selection mask is a dense `[n_ctx, n_ubatch]` f16 tensor per indexer layer. With the
+  2048 ubatch that is 4 GiB, the fit cannot leave room for weights, and it placed **0/42 layers**
+  on the GPU (whole model on CPU: 6.8 t/s). Above 256K the ubatch is now halved until
+  `n_ctx × n_ubatch × 2 ≤ device/16` (256 at 1M). Measured Qwen4 1M: 6.8 → 19.5 t/s.
+- the windowed draft (window 8192, target 1M) sees <1% of the context, while every verify row
+  pays the target's QSA scan. Measured with the same ubatch: **19.3 TG without MTP vs 10.9 with**
+  (the draft steps also grow from ~5 to 16–22 ms at 1M). The cost model now marks an indexer
+  model verify-limited when the target is ≥64× the draft window, even if the KV is host-visible.
+  `--spec-type draft-mtp` still forces it.
+
+At 256K the ubatch stays 2048 and the existing verify cap keeps MTP off; at 128K and below MTP
+stays on (Qwen4 32K measured 25.8 t/s, Qwen4 256K 16.3 t/s unchanged).
 
 **KV cache.** `q8_0` costs ~0.01% perplexity against f16 and halves the cache. A cache larger than
 a quarter of the device is moved to host-visible memory by the runtime, and a host cache costs

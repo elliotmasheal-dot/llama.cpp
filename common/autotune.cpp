@@ -340,6 +340,7 @@ struct autotune_mtp_cost {
     double   allowed_layers   = 0.0;
     bool     kv_host_visible  = false;
     bool     verify_limited   = false; // the target verify compute is O(ctx) and competes for the device
+    bool     verify_window_limited = false; // windowed draft at a target much longer than the window
     bool     fits             = true;
 };
 
@@ -390,6 +391,14 @@ static autotune_mtp_cost autotune_eval_mtp(
         if (info.indexer_layers > 0) {
             // the sparse selection buffers are host-side when the main KV is host-visible
             c.verify_limited = kv_main_device && n_ctx_target > cap_idx;
+            // ...but host-side buffers are not free: a windowed draft at a very long target
+            // pays the target's QSA scan per verify row while the draft sees only the window.
+            // measured on Qwen4-35B at 1M (window 8192, ub 256): 19.3 TG without MTP vs 10.9
+            // with it. once the window covers less than 1/64 of the target, speculation loses.
+            if (n_ctx_target >= 64ull * std::max<uint32_t>(1, n_ctx)) {
+                c.verify_limited = true;
+                c.verify_window_limited = true;
+            }
         } else {
             // a dense [n_kv, n_outputs] verify mask is device-local and O(ctx)
             c.verify_limited = n_ctx_target > cap_attn;
@@ -604,10 +613,14 @@ void common_autotune_apply(common_params & params, llama_example ex) {
             LOG_INF("%s: MTP disabled: the draft KV no longer fits device-local memory and would "
                     "compete with the target's host cache/page cache; pass --spec-type draft-mtp "
                     "to force it\n", __func__);
+        } else if (cost.verify_window_limited) {
+            LOG_INF("%s: MTP disabled: the target (%u) is more than 64x the draft window (%u), so "
+                    "every verify row pays the full QSA scan while the draft sees only the window; "
+                    "measured Qwen4 1M 19.3 TG without MTP vs 10.9 with it. pass --spec-type "
+                    "draft-mtp to force it\n", __func__, n_ctx, n_ctx_draft);
         } else if (cost.verify_limited) {
-            LOG_INF("%s: MTP disabled: with the main KV device-local, the QSA verify compute "
-                    "grows with ctx and would displace target experts here; pass --spec-type "
-                    "draft-mtp to force it\n", __func__);
+            LOG_INF("%s: MTP disabled: the verify compute grows with ctx and would displace target "
+                    "experts here; pass --spec-type draft-mtp to force it\n", __func__);
         } else {
             LOG_INF("%s: MTP disabled: the draft context would displace %.1f expert layers "
                     "(allowed %.1f at indexer share %.2f); pass --spec-type draft-mtp to force it\n",
@@ -647,6 +660,19 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         }
         params.auto_tune_batch = true;
         LOG_INF("%s: batch/ubatch %d/%d\n", __func__, params.n_batch, params.n_ubatch);
+
+        // the QSA selection mask is [n_ctx, n_ubatch] f16 for each indexer layer. at 1M a 2048
+        // ubatch reserves 4 GiB per layer, which the fit then cannot leave for weights (it put
+        // 0/42 layers on the GPU) and the runtime fails to initialize when MTP is off (measured
+        // Qwen4 1M: ub 512+ -> ErrorOutOfDeviceMemory, ub 256 starts). keep the reserve under
+        // 1/16 of the device; <=256K is unaffected because its mask already fits.
+        if (info.indexer_layers > 0 && ctx_set && n_ctx > 262144 && dev_total > 0) {
+            const uint64_t cap = dev_total / 16;
+            while (params.n_ubatch > 64 && (uint64_t) n_ctx * params.n_ubatch * 2ull > cap) {
+                params.n_ubatch /= 2;
+            }
+            LOG_INF("%s: ubatch %u (QSA mask cap at ctx %u)\n", __func__, params.n_ubatch, n_ctx);
+        }
     }
 
     size_t host_free  = 0;
