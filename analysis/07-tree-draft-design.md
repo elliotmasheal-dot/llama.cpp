@@ -58,3 +58,12 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 - R16 行分块执行器（verify-chunks）：同 batch 行的分块重扫，已实测负——树形不共享该机制。
 - R18 自适应深度：树形是它的推广（线性 = 宽度 1 的树），R18 的生存率估计器直接复用。
 - R26 的 draft head 副本：树形的每步 draft GEMV 次数不变（每节点一次），副本继续有效。
+
+## 8. draft_mtp 代码流程图（2026-12-05 会话实测读通，`common/speculative.cpp`）
+
+- **draft()**（:2362）：每 seq 一个 draft 链。结构 = ①自适应 cap（:2378-2413，R18 的生存率估计器与 probe）；②fuse catch-up 预置行（:2437-2480，上一轮 verify 的已接受前缀作为本轮 step-0 的 KV 预置，`batch.set_embd_state_row` 配对设备 h 行）；③step-0（:2482，`batch.add(id_last, pos0)` + `set_embd_state(pending_h)`）；④循环（:2499-2612）：`llama_process(ctx_dft, DECODE, batch)` → 采样（:2544，greedy 取 `cur_p->data[0]`）→ `p_min` 早停（:2559）→ cap 停止（:2577）→ **growing-KV 增量**（:2600-2604，只加新 token + `set_embd_state(h_row)`，KV 已含前缀）。
+- **每步 KV 语义**：非 chain_heads 时 draft KV 按位置增长（`batch.add(id, pos0+i+1)`）——分支候选 B 在 pos0+cap 的 forward 会**覆盖链上 A 的同层 KV cell**（同 seq 同位置）。→ 分支必须走独立 seq：`llama_memory_seq_cp(mem, seq, seq_b, 0, fork_pos)`（KV 前缀复制 ≤8 cell × 1 层，字节量微小）后对 seq_b 做一次 forward；draft ctx 的 reserve 按 `ub_draft` 计，单 token 的 seq_b decode 行在其内。
+- **chain_heads 路径**（:2506-2514，n_mtp_layers>1 的模型）：每步整链重算 + `llama_set_nextn_layer_offset`，KV 天然按 head 层分离——分支在这个模式下只需给 seq_b 一次同样的整链重算（成本 ×k，仅适用 k=2 原型）。
+- **verify 批**由调用方从 `dp.result` 构造（本文件之外）；树形 verify = 链行 + 叶行，mask 的唯一改动是叶行不看兄弟行（llama-graph 的 mask 填充处加树模式）。
+- **accept()**（:2640）与 `fuse_pend`（:2626）：树形 accept 的改动点——走链到分叉，然后检查两个叶行的 target argmax。
+- **环境门**：所有新行为置于 `LLAMA_SPEC_TREE_FORK=1`（默认关），`--spec-draft-tree-fork` 显式覆盖；`n_max` 不变，树形只在 cap≥2 时启用。
