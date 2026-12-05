@@ -541,3 +541,11 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 - 带宽核算：全部 gather 字节（10 层 × 4042 wg × 608 KB ≈ 24.6 GB / 299 ms = 82 GB/s）为 L2 消费——d≈0 时各查询行的选择高度重叠（同 ~2111 行窗口，每 KV 头 1.3 MB，入 L2），DRAM 流量仅 ~26 MB/pass。**非带宽受限，是 gather 链的延迟受限**（索引→gather→反量化→点积 串行）。
 - 改进方向（shader 手术，风险在数值路径）：① 相邻查询行共享 gather（d≈0 时选择几乎相同，一行多行合批可摊索引读与 gather）；② 软件流水（预取 row i+1 的 K/V 隐藏延迟）；③ q4_0 反量化与点积的融合优化。验证门：`test-backend-ops` 位精确 + PPL 逐位 + 1M PP A/B。
 - 预期：2×（299→150 ms）→ Qwen4 1M PP 664.9 → ~707（+6%）。收益中等但确定。
+
+### §R32 续：FA 稀疏预填的低效点定位（代码级，实施规格就绪）
+
+读 `flash_attn.comp` + `flash_attn_base.glsl::fa_kv_index` + `flash_attn_dequant.glsl` 后定位：
+- **staging 循环逐 4 值调用 `dequantize4`**（:255-274 K、:506-525 V）：每调用做 (iqs&0xF)/2 索引数学 + 读块（packed16 块：qs 16×u16 + d）——**每 32 值块被调用 8 次，scale d 与重叠 qs 字节被重复读 8×**，且 4 值/调用的负载太窄（非合并宽读）。
+- **改进规格**：q4_0/q4_1/q5_0/q5_1/iq4_nl 家族新增"整块 staging"路径——一线程读整个块（4-5 个 u32 合并读）、一次性反量化 32 值写 shmem（f16vec4×8），dequant 调用数 8×↓、load 数 4×↓、scale 读 1×。其余 FA 类型（F16/BF16/F32/Q8_0）保持原路径。sparse 的顺序 gather（索引表按 pool 排序）使整块读天然合并。
+- **改点**：`flash_attn.comp` 的 K staging（:255-294）与 V staging（:506-525）加 `FA_DEQUANT_BLOCK_*` 分支；`flash_attn_dequant.glsl` 加整块宏。验证门：`test-backend-ops`（FA 全类型位精确）+ PPL 逐位 + 1M PP A/B（目标 299→~180 ms/pass，Qwen4 1M PP 664.9 → ~690-700）。
+- **风险**：shmem 布局与所有 FA 管线共享——必须逐类型跑 test-backend-ops 全量。
