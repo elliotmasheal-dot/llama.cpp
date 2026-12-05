@@ -67,3 +67,9 @@ draft ubatch 公式相应改为 `ub_draft = next_pow2(max(8, 节点数))`（现�
 - **verify 批**由调用方从 `dp.result` 构造（本文件之外）；树形 verify = 链行 + 叶行，mask 的唯一改动是叶行不看兄弟行（llama-graph 的 mask 填充处加树模式）。
 - **accept()**（:2640）与 `fuse_pend`（:2626）：树形 accept 的改动点——走链到分叉，然后检查两个叶行的 target argmax。
 - **环境门**：所有新行为置于 `LLAMA_SPEC_TREE_FORK=1`（默认关），`--spec-draft-tree-fork` 显式覆盖；`n_max` 不变，树形只在 cap≥2 时启用。
+
+## 9. verify 侧的 KV 碰撞与影子 seq 方案（读 server-context.cpp :616-669 后的修正）
+
+服务端 verify 批把 sampled + draft tokens 按**顺序位置**线性添加（`batch.add(tok, pos0++)`）。树形叶 2 与叶 1 在同一 fork 位置：两行会在 KV cache 写入**同位置的两个 cell**，dense/因果 mask 按 cell 索引可以互相屏蔽，但**接受后的清理无法用 position-based `seq_rm` 区分同位置的两个 cell**——拒绝叶会连带删除正确叶。且位置失序会破坏 `prompt.tokens.pos_next()` 的簿记。
+
+**修正方案（verify-on-shadow-seq）**：树形 verify 行加到一个 seq_cp 出来的影子序列上（前缀 KV 复制一次），行 mask = 完整祖先链；verify 图完成后按 accept 遍历结果把接受的 token **线性追加回主 seq**（正常位置），然后 `seq_rm` 整个影子。这与 draft ctx 的窗口回滚（`memory_seq_rm`，R22 已有）同机制，不触碰主 seq 的位置簿记。成本：影子 seq 的行数 KV（≤树节点数 cell）+ 一次前缀 seq_cp。
