@@ -66,6 +66,7 @@ struct common_autotune_model_info {
     uint32_t indexer_layers    = 0; // trunk layers with an indexer key projection
     uint32_t indexer_head_size = 0; // indexer key length
     uint32_t indexer_n_head    = 0; // indexer query heads
+    uint32_t indexer_top_k     = 0; // cells the indexer keeps per row (selection width)
     uint32_t indexer_kpool     = 0; // smallest compress ratio above 1, 0 if not pooled
 
     // the target output head: the source of the draft-only low-precision copy

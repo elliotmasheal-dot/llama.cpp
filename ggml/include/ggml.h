@@ -2280,6 +2280,15 @@ extern "C" {
             struct ggml_tensor * a,
             int32_t              n_kv_max);
 
+    // Treat the mask (src[3]) as a precomputed sparse index list instead of an f16 mask.
+    // The tensor is I32 [n_sel, ne1, ne2, ne3]: for every (query row, stream) it lists the KV
+    // columns to attend to, one per slot, and -1 marks an inactive slot. Used together with
+    // ggml_flash_attn_ext_set_n_kv_max(a, n_sel). The rows are visited in list order, so a
+    // sorted list keeps the K/V reads sequential.
+    GGML_API void ggml_flash_attn_ext_set_index_mask(
+            struct ggml_tensor * a,
+            bool                 index);
+
     GGML_API void ggml_flash_attn_ext_add_sinks(
             struct ggml_tensor * a,
             struct ggml_tensor * sinks);

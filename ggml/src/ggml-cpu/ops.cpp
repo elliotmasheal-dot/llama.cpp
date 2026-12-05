@@ -9586,6 +9586,8 @@ static void ggml_compute_forward_flash_attn_ext_f16(
 void ggml_compute_forward_flash_attn_ext(
         const ggml_compute_params * params,
         ggml_tensor * dst) {
+    // an I32 mask is a sparse index list only the Vulkan flash attention reads
+    GGML_ASSERT(dst->src[3] == nullptr || dst->src[3]->type == GGML_TYPE_F16);
     switch (ggml_prec_get_acc(dst)) {
         case GGML_PREC_UNDEFINED:
         case GGML_PREC_F32:

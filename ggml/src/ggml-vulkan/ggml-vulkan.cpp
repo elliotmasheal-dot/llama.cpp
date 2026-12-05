@@ -9152,7 +9152,12 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_fa_tuning_params tuning_params = get_fa_tuning_params(ctx->device, HSK, HSV, 32, KV, k_type_eff, v_type_eff, f32acc, qk_ratio);
     const uint32_t max_gqa = std::min(tuning_params.block_rows, 32u);
 
-    if (N <= 8 && qk_ratio > 1 && qk_ratio <= max_gqa &&
+    // a precomputed sparse index list is per query row, so every query row needs its own
+    // workgroup even during prefill. the grouped-query layout gives exactly that (workgroup x
+    // selects the query position), so it is not limited to the short decode batches here.
+    const bool mask_is_idx_early = mask && ggml_get_op_params_i32(dst, 5) != 0;
+
+    if ((N <= 8 || mask_is_idx_early) && qk_ratio > 1 && qk_ratio <= max_gqa &&
         qk_ratio * nek2 == neq2 && nek2 == nev2 && nem2 <= 1) {
         // grouped query attention - make the N dimension equal to gqa_ratio, reduce
         // workgroups proportionally in y dimension. The shader will detect gqa_ratio > 1
@@ -9178,11 +9183,17 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
 
     // Sparse mask hint (op_params[4]): compact the <= n_kv_max finite positions and gather only those.
     const int32_t n_kv_max = mask ? ggml_get_op_params_i32(dst, 4) : 0;
+    // op_params[5]: the mask is already the compact per-row index list (I32), no compaction pass
+    const bool mask_is_idx = mask && ggml_get_op_params_i32(dst, 5) != 0;
+    GGML_ASSERT(!mask_is_idx || mask->type == GGML_TYPE_I32);
     static const bool disable_sparse = getenv("GGML_VK_FA_SPARSE_DISABLE") != nullptr;
     const bool kv_f16 = k_type_eff == GGML_TYPE_F16 && v_type_eff == GGML_TYPE_F16;
     // cm2 dense is fast, so it needs a larger reduction to win.
     // With quantized K/V, sparse only breaks even around 16x (measured on RDNA3/RDNA4).
     const int64_t min_ratio = tuning_params.path == FA_COOPMAT2 ? 4 : (kv_f16 ? 2 : 16);
+    // a precomputed index list already is the compacted form: there is no [n_kv, n_tokens] mask to
+    // walk, so gathering any proper subset is cheaper than scanning the dense KV
+    const int64_t sparse_min_ratio = mask_is_idx ? 1 : min_ratio;
     // coopmat2 vector decode requires 8B strides.
     auto sparse_gather_aligned = [](const ggml_tensor * t) {
         return (t->type != GGML_TYPE_F16 && t->type != GGML_TYPE_BF16) ||
@@ -9191,9 +9202,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     const bool use_sparse = !disable_sparse && n_kv_max > 0 && mask &&
                             max_bias == 0.0f && logit_softcap == 0.0f &&
                             (tuning_params.path != FA_COOPMAT2 || (sparse_gather_aligned(k) && sparse_gather_aligned(v))) &&
-                            nem0 == KV &&
-                            (int64_t)KV >= std::max<int64_t>(4096, min_ratio * (int64_t)n_kv_max) &&
-                            (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1));
+                            (gqa_ratio > 1 || (tuning_params.path == FA_SCALAR && N == 1)) &&
+                            // a precomputed index list is the only way to read this mask, so the
+                            // dense-gather break-even does not apply (it may also be longer than
+                            // the used KV: the extra slots are -1 padding)
+                            (mask_is_idx ||
+                             (nem0 == KV && (int64_t)KV >= std::max<int64_t>(4096, sparse_min_ratio * (int64_t)n_kv_max)));
+    // an index mask has no dense interpretation: the sparse gather is mandatory
+    GGML_ASSERT(!mask_is_idx || use_sparse);
 
     const uint32_t q_stride = (uint32_t)(nbq1 / ggml_type_size(q->type));
     const uint32_t q_stride_eff = gqa_ratio > 1 ? (uint32_t)(nbq2 / ggml_type_size(q->type)) : q_stride;
@@ -9250,7 +9266,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     bool use_mask_opt = mask && !use_sparse && nem1 >= 32 && nem0 * nem1 > 32768 && nem0 >= tuning_params.block_cols * 16
                         && (ctx->device->architecture != vk_device_architecture::AMD_GCN || HSK > 256 || HSV > 256);
     vk_fa_pipeline_state fa_pipeline_state = get_fa_pipeline_state(ctx->device, tuning_params, HSK, HSV, aligned, f32acc,
-                                                                   mask != nullptr, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff);
+                                                                   mask != nullptr && !mask_is_idx, use_mask_opt, logit_softcap != 0, use_sparse, k_type_eff, v_type_eff);
 
     vk_pipeline pipeline = nullptr;
 
@@ -9456,13 +9472,14 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     }
 
     // Sparse index scratch reuses prealloc_y (mutually exclusive with mask opt).
-    const uint64_t sparse_idx_size = use_sparse
+    // A precomputed index mask already is the compact list and needs no scratch.
+    const uint64_t sparse_idx_size = use_sparse && !mask_is_idx
         ? sizeof(int32_t) * (uint64_t)n_kv_max * nem1 * nem2 * nem3
         : 0;
     vk_pipeline sparse_compact_pipeline = ctx->device->fa_sparse_compact_use_subgroups
         ? ctx->device->pipeline_fa_sparse_compact_subgroup
         : ctx->device->pipeline_fa_sparse_compact;
-    if (use_sparse) {
+    if (use_sparse && !mask_is_idx) {
         ggml_pipeline_request_descriptor_sets(ctx, sparse_compact_pipeline, 1);
         if (ctx->prealloc_size_y < sparse_idx_size) {
             ctx->prealloc_size_y = sparse_idx_size;
@@ -9485,8 +9502,10 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
     vk_subbuffer mask_buf = mask ? ggml_vk_tensor_subbuffer(ctx, mask) : q_buf;
     vk_subbuffer sinks_buf = sinks ? ggml_vk_tensor_subbuffer(ctx, sinks) : q_buf;
     vk_subbuffer mask_opt_buf = use_mask_opt ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
-    vk_subbuffer sparse_buf = use_sparse ? ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0) : q_buf;
-    if (use_mask_opt || use_sparse) {
+    vk_subbuffer sparse_buf = !use_sparse ? q_buf
+                            : mask_is_idx ? mask_buf
+                            : ggml_vk_subbuffer(ctx, ctx->prealloc_y, 0);
+    if (use_mask_opt || (use_sparse && !mask_is_idx)) {
         // the mask opt bits and the sparse index list overwrite a matmul input converted into prealloc_y
         ctx->prealloc_y_last_pipeline_used = nullptr;
         ctx->prealloc_y_last_tensor_used = nullptr;
@@ -9570,7 +9589,7 @@ void ggml_vk_flash_attn(ggml_backend_vk_context * ctx, vk_context& subctx, const
         ggml_vk_sync_buffers(ctx, subctx);
     }
 
-    if (use_sparse)
+    if (use_sparse && !mask_is_idx)
     {
         const vk_op_flash_attn_sparse_compact_push_constants sc_pc = {
             KV,
@@ -17223,7 +17242,8 @@ static bool ggml_backend_vk_device_supports_op(ggml_backend_dev_t dev, const ggm
                 if (op->type != GGML_TYPE_F32) {
                     return false;
                 }
-                if (op->src[3] && op->src[3]->type != GGML_TYPE_F16) {
+                // f16 mask, or an I32 precomputed sparse index list (ggml_flash_attn_ext_set_index_mask)
+                if (op->src[3] && op->src[3]->type != GGML_TYPE_F16 && op->src[3]->type != GGML_TYPE_I32) {
                     return false;
                 }
                 auto fa_kv_ok = [](ggml_type t) {

@@ -57,6 +57,8 @@ Useful flags for measurement and debugging (all env-gated, zero overhead when un
 - `GGML_CPU_PERF_LOGGER=1`, `GGML_CPU_MOE_TRACE=1`, `GGML_VK_PERF_LOGGER=1` — per-op CPU/Vulkan timings (`GGML_CPU_MOE_TRACE` also covers the repacked MoE path: `[cpu-moe-extra]`, so the host-expert matmul is visible)
 - `LLAMA_MOE_ID_DUMP=<file>` — appends the selected expert ids of every small-batch (≤8 tokens) CPU MoE call, one line per tensor/call; for expert-reuse and MoE-cache studies (plan R20)
 - `LLAMA_MOE_CACHE_WITH_MTP=1` — keeps the MoE cache with MTP; measured negative even with the frozen-map/CPU-share path (plan §4, R20)
+- `LLAMA_QSA_IDX_MASK=0` — QSA prefill keeps the fused dense top-k mask instead of the sparse I32 index list (the default). The index list skips the `[n_kv, n_tokens]` mask and its compaction; Qwen4 1M/10k PP 420 vs 204 t/s, PPL bit-identical (plan R24)
+- `LLAMA_QSA_RESERVE_POOL_CAP=<pools>` — caps the pool dimension of the indexer reserve graph (default 16384 pools = 64K tokens) so a 1M context can reserve a 2048 ubatch; longer prompts grow the buffers at runtime
 
 ## Architecture
 

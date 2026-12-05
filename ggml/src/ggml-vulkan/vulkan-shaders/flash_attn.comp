@@ -462,6 +462,19 @@ void main() {
             }
         }
 
+        // With a precomputed sparse index list there is no mask to read: the list itself defines
+        // the visible columns, so every inactive slot (-1 padding) must be excluded here.
+        if (USE_SPARSE && !MASK_ENABLE) {
+            [[unroll]] for (uint32_t c = 0; c < cols_per_thread; ++c) {
+                [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
+                    uint32_t kcol;
+                    if (!fa_kv_index(j * Bc + c * cols_per_iter + col_tid, kcol)) {
+                        Sf[r][c] = ACC_TYPE(NEG_FLT_MAX_OVER_2);
+                    }
+                }
+            }
+        }
+
         float eMf[rows_per_thread];
         [[unroll]] for (uint32_t r = 0; r < rows_per_thread; ++r) {
             float rowmaxf = NEG_FLT_MAX_OVER_2;

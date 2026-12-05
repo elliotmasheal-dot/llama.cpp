@@ -123,6 +123,9 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
             if (autotune_gguf_type_u32(gguf_ctx, a + ".attention.indexer.head_count", v)) {
                 info.indexer_n_head = v;
             }
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".attention.indexer.top_k", v)) {
+                info.indexer_top_k = v;
+            }
             autotune_gguf_arr_u32_min_above_one(gguf_ctx, a + ".attention.compress_ratios", info.indexer_kpool);
         }
 
@@ -630,6 +633,7 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     // --- MTP speculative decoding -----------------------------------------
     const bool spec_supported = ex == LLAMA_EXAMPLE_CLI || ex == LLAMA_EXAMPLE_SERVER ||
                                 ex == LLAMA_EXAMPLE_COMPLETION || ex == LLAMA_EXAMPLE_SPECULATIVE;
+    bool mtp_cost_reserved = false;
     if (spec_supported && autotune_spec_is_default(params) && info.has_mtp()) {
         const int32_t n_max = (n_ctx <= 8192) ? 5 : 3;
 
@@ -684,6 +688,7 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         if (cost.fits || dev == nullptr) {
             params.speculative.types = { COMMON_SPECULATIVE_TYPE_DRAFT_MTP };
             params.speculative.draft.n_max = n_max;
+            mtp_cost_reserved = true;
             if (!ub_explicit && n_ctx > 8192) {
                 params.speculative.draft.n_ubatch = ub_draft;
             }
@@ -724,6 +729,39 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     // an explicit --spec-draft-head-quant, and the automatic q4_0 selection above.
     const bool spec_mtp = std::find(params.speculative.types.begin(), params.speculative.types.end(),
             COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params.speculative.types.end();
+    // a forced --spec-type draft-mtp skips the automatic branch above, which is also what
+    // reserved the draft context through the fit. Without the reservation the fit fills the
+    // device to its margin and the MTP context + NextN weights fail to initialize (measured
+    // Qwen3.6 1M: ErrorOutOfDeviceMemory with MTP forced). Charge them to the fit like the copy.
+    if (info.has_mtp() && spec_mtp && !mtp_cost_reserved && dev != nullptr) {
+        const int32_t n_max = params.speculative.draft.n_max > 0 ? params.speculative.draft.n_max : 3;
+        uint32_t ub_draft = params.speculative.draft.n_ubatch > 0
+            ? (uint32_t) params.speculative.draft.n_ubatch
+            : (n_ctx > 8192 ? autotune_draft_ubatch(n_max, n_streams)
+                            : (uint32_t) std::max(1, params.n_ubatch));
+        int32_t win = params.speculative.draft.n_ctx_window;
+        if (win <= 0 && n_ctx > 8192) {
+            win = 8192;
+        }
+        const uint32_t n_ctx_draft = win > 0 && (uint32_t) win < n_ctx ? (uint32_t) win : n_ctx;
+        const autotune_mtp_cost cost = autotune_eval_mtp(info, n_ctx_draft, n_ctx, n_streams, dev_total,
+                params.cache_type_k, params.cache_type_v, ub_draft, 0);
+        if (cost.draft_bytes > 0) {
+            params.fit_extra_mem.emplace_back(dev, (size_t) cost.draft_bytes);
+            // the runtime applies the same defaults, so a forced MTP context gets the windowed KV
+            // (a full-context draft KV at 1M is 2 GiB and fails to allocate)
+            params.speculative.draft.n_max = n_max;
+            if (params.speculative.draft.n_ubatch == 0) {
+                params.speculative.draft.n_ubatch = ub_draft;
+            }
+            if (params.speculative.draft.n_ctx_window == 0) {
+                params.speculative.draft.n_ctx_window = win;
+            }
+            LOG_INF("%s: reserving %.0f MiB for the forced MTP draft in the fit "
+                    "(NextN weights + draft context, ubatch %u, window %u)\n", __func__,
+                    cost.draft_bytes / (double) MiB, ub_draft, n_ctx_draft);
+        }
+    }
     if (info.has_mtp() && spec_mtp && params.speculative.draft.head_quant != GGML_TYPE_COUNT && dev != nullptr) {
         const uint64_t bytes = common_autotune_draft_head_bytes(info, params.speculative.draft.head_quant);
         if (bytes > 0) {
@@ -749,17 +787,20 @@ void common_autotune_apply(common_params & params, llama_example ex) {
         params.auto_tune_batch = true;
         LOG_INF("%s: batch/ubatch %d/%d\n", __func__, params.n_batch, params.n_ubatch);
 
-        // the QSA selection mask is [n_ctx, n_ubatch] f16 for each indexer layer. at 1M a 2048
-        // ubatch reserves 4 GiB per layer, which the fit then cannot leave for weights (it put
-        // 0/42 layers on the GPU) and the runtime fails to initialize when MTP is off (measured
-        // Qwen4 1M: ub 512+ -> ErrorOutOfDeviceMemory, ub 256 starts). keep the reserve under
-        // 1/16 of the device; <=256K is unaffected because its mask already fits.
-        if (info.indexer_layers > 0 && ctx_set && n_ctx > 262144 && dev_total > 0) {
+        // The dense QSA selection mask used to be [n_ctx, n_ubatch] f16 per indexer layer: at 1M a
+        // 2048 ubatch reserved 4 GiB and the fit placed 0/42 layers on the GPU. The sparse index
+        // list replaced it: what remains is the indexer score, [n_pool, n_ubatch] f32 plus the pool
+        // mask f16, with n_pool capped by the reserve (LLAMA_QSA_RESERVE_POOL_CAP, 16384 pools =
+        // 64K tokens) and the compact selection [indexer_top_k, n_ubatch] i32. Keep that under
+        // 1/16 of the device, as before.
+        if (info.indexer_layers > 0 && info.indexer_kpool > 0 && ctx_set && n_ctx > 262144 && dev_total > 0) {
             const uint64_t cap = dev_total / 16;
-            while (params.n_ubatch > 64 && (uint64_t) n_ctx * params.n_ubatch * 2ull > cap) {
+            const uint64_t pool_cap = std::min<uint64_t>((uint64_t) n_ctx / info.indexer_kpool, 16384);
+            const uint64_t per_tok  = pool_cap*6 + (uint64_t) std::max<uint32_t>(info.indexer_top_k, 2048)*4 + 64;
+            while (params.n_ubatch > 64 && per_tok * params.n_ubatch > cap) {
                 params.n_ubatch /= 2;
             }
-            LOG_INF("%s: ubatch %u (QSA mask cap at ctx %u)\n", __func__, params.n_ubatch, n_ctx);
+            LOG_INF("%s: ubatch %u (QSA sparse mask reserve at ctx %u)\n", __func__, params.n_ubatch, n_ctx);
         }
     }
 
@@ -815,13 +856,20 @@ void common_autotune_apply(common_params & params, llama_example ex) {
     // --- load mode ---------------------------------------------------------
     // host experts must be resident: mmap'd expert pages are not pinned and cost ~2x on upload
     // and ~1.5x on decode (docs/baseline.md, benchmark 2). only pin when the host has the room.
+    // The device holds its share of the weights, so only the rest has to stay in host RAM: the
+    // whole-file test used to fail on any machine at 1M even when the host share fit comfortably.
     if (params.load_mode == LLAMA_LOAD_MODE_AUTO && host_experts) {
-        if (host_total == 0 || host_total >= info.file_bytes + info.file_bytes / 4 + 2 * 1024 * MiB) {
+        const uint64_t dev_share = std::min<uint64_t>(info.file_bytes, dev_total);
+        const uint64_t host_bytes = info.file_bytes - dev_share;
+        // room for the host-visible KV cache, the compute buffers and the OS
+        const uint64_t need = host_bytes + 6ull * 1024 * MiB;
+        if (host_total == 0 || host_total >= need) {
             params.load_mode = LLAMA_LOAD_MODE_NONE;
-            LOG_INF("%s: expert weights stay in host memory, loading without mmap\n", __func__);
+            LOG_INF("%s: expert weights stay in host memory, loading without mmap (%.0f MiB host)\n",
+                    __func__, host_bytes / (double) MiB);
         } else {
-            LOG_WRN("%s: not enough host memory to pin %" PRIu64 " MiB of weights, keeping mmap\n",
-                    __func__, info.file_bytes / MiB);
+            LOG_WRN("%s: not enough host memory to pin %.0f MiB of host weights, keeping mmap\n",
+                    __func__, host_bytes / (double) MiB);
         }
     }
 

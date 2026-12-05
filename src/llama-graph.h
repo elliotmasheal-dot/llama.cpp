@@ -1360,7 +1360,8 @@ struct llm_graph_context {
             ggml_tensor * v_mla,   // [n_embd_head_v_mla, n_embd_head_v, n_head_v]
                 int64_t   n_kv_max,
                   float   kq_scale,
-                    int   il) const;
+                    int   il,
+                   bool   kq_mask_is_idx = false) const;
 
     // prompt-processing attention through the regular matmul kernels (q blocked over the KV length)
     //   q: [n_embd_head, n_tokens, n_head], k/v: [n_embd_head, n_kv, n_head_kv] (permuted views)

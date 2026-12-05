@@ -771,7 +771,19 @@ llama_model_qwen4exp::llm_graph_input_kpool * llama_model_qwen4exp::graph::build
     GGML_ASSERT(mctx_idx != nullptr);
 
     const uint32_t kpool  = hparams.indexer_kpool;
-    const uint32_t n_pool = mctx_hyb->get_n_kpool();
+    uint32_t       n_pool = mctx_hyb->get_n_kpool();
+
+    // The indexer buffers (score, pool mask, selection) are O(n_pool x n_tokens). At 1M the cache
+    // holds n_ctx/kpool pools, so a reserve graph built for the whole cache would charge gigabytes
+    // per layer and leave no room for expert layers. Reserve for a bounded pool count instead; the
+    // runtime graph grows past it only for contexts longer than qsa_reserve_pool_cap*kpool tokens.
+    {
+        static const uint32_t qsa_reserve_pool_cap = getenv("LLAMA_QSA_RESERVE_POOL_CAP")
+            ? (uint32_t) std::max(1024, atoi(getenv("LLAMA_QSA_RESERVE_POOL_CAP"))) : 16384u;
+        if (res->is_reserve) {
+            n_pool = std::min(n_pool, qsa_reserve_pool_cap);
+        }
+    }
 
     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
 
@@ -881,6 +893,68 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
 
     // flash attention requires an f16 mask
     const ggml_type type_mask = cparams.flash_attn ? GGML_TYPE_F16 : GGML_TYPE_F32;
+
+    // The selection is the compact form of the [n_kv, n_tokens] mask: instead of materializing
+    // the mask and compacting it again in the attention, hand the attention the index list
+    // directly. The Vulkan flash attention reads it (an I32 mask); CPU attention keeps the dense
+    // path below. The picks are sorted by pool id, so the K/V gather is sequential.
+    bool use_idx_mask = false;
+    {
+        static const char * env_idx = getenv("LLAMA_QSA_IDX_MASK");
+        const bool idx_disabled = env_idx != nullptr && atoi(env_idx) == 0;
+        // prefill only: the per-token index list is built through a chain of small ops, and at
+        // decode (<= 8 tokens) the fused top-k mask is cheaper than the extra splits it costs.
+        // measured Qwen4 1M/10k prompt: PP 204 -> 420 t/s; generation is unchanged.
+        if (!idx_disabled && cparams.flash_attn && n_tokens > 8 && ubatch.n_seqs_unq == 1) {
+            ggml_backend_dev_t dev = model.dev_layer(il);
+            if (dev != nullptr) {
+                ggml_backend_dev_props props = {};
+                ggml_backend_dev_get_props(dev, &props);
+                use_idx_mask = props.type == GGML_BACKEND_DEVICE_TYPE_GPU ||
+                               props.type == GGML_BACKEND_DEVICE_TYPE_IGPU;
+            }
+        }
+    }
+
+    if (use_idx_mask) {
+        const int64_t n_kv = inp_kpool->n_kv;
+
+        ggml_tensor * ord = ggml_argsort(ctx0, ggml_cast(ctx0, top_k, GGML_TYPE_F32), GGML_SORT_ORDER_ASC);
+        // get_rows gathers rows along dim 0, batched over a.ne[2] == b.ne[1]: view top_k as one
+        // row per pick, one batch per token, then ord (one sort per row) picks the ascending order
+        ggml_tensor * picks = ggml_reshape_2d(ctx0,
+                ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, top_k, 1, n_top_pool, n_tokens), ord),
+                n_top_pool, n_tokens); // [n_top_pool, n_tokens], ascending
+
+        // a pick is live when its pool is visible: a visible score is a rectified sum >= 0, an invisible one is -inf
+        ggml_tensor * top_score = ggml_get_rows(ctx0, ggml_reshape_3d(ctx0, score, 1, n_pool, n_tokens), picks);
+        ggml_tensor * live = ggml_clamp(ctx0, ggml_scale_bias(ctx0, top_score, 1.0f, 1.0f), 0.0f, 1.0f);
+        live = ggml_reshape_2d(ctx0, ggml_repeat_4d(ctx0, live, kpool, n_top_pool, n_tokens, 1), kpool*n_top_pool, n_tokens);
+
+        ggml_tensor * cells = ggml_get_rows(ctx0, inp_kpool->pool_idxs,
+                ggml_reshape_1d(ctx0, picks, n_top_pool*n_tokens)); // [kpool, n_top_pool*n_tokens]
+        cells = ggml_reshape_2d(ctx0, cells, kpool*n_top_pool, n_tokens);
+        ggml_tensor * cells_f = ggml_cast(ctx0, cells, GGML_TYPE_F32);
+        cells_f = ggml_scale_bias(ctx0, cells_f, 1.0f, 1.0f);   // +1
+        cells_f = ggml_mul(ctx0, cells_f, live);                // 0 for a dead pick
+        cells_f = ggml_scale_bias(ctx0, cells_f, 1.0f, -1.0f);  // -1 for a dead pick
+        cells = ggml_cast(ctx0, cells_f, GGML_TYPE_I32);
+
+        // the tail keeps its real cells; the n_kv sentinel becomes -1
+        ggml_tensor * tail_f = ggml_cast(ctx0, inp_kpool->tail_idxs, GGML_TYPE_F32);
+        ggml_tensor * tail_live = ggml_clamp(ctx0, ggml_scale_bias(ctx0, tail_f, -1.0f, (float) n_kv), 0.0f, 1.0f); // 1 = sentinel
+        tail_live = ggml_scale_bias(ctx0, tail_live, -1.0f, 1.0f);                                                    // 1 = real cell
+        tail_f = ggml_scale_bias(ctx0, tail_f, 1.0f, 1.0f);      // +1
+        tail_f = ggml_mul(ctx0, tail_f, tail_live);              // 0 for the sentinel
+        tail_f = ggml_scale_bias(ctx0, tail_f, 1.0f, -1.0f);     // -1 for the sentinel
+        ggml_tensor * tail = ggml_cast(ctx0, tail_f, GGML_TYPE_I32);
+
+        ggml_tensor * sel_i = ggml_concat(ctx0, cells, tail, 0);
+        GGML_ASSERT(sel_i->ne[0] == inp_kpool->n_sel);
+        cb(sel_i, "indexer_sel_idx", il);
+
+        return sel_i;
+    }
 
     // keep the cells of the live picked pools and the tail, -inf elsewhere
     // all retained cells are in the token's sequence, so the kq_mask is not needed
@@ -993,11 +1067,17 @@ ggml_tensor * llama_model_qwen4exp::graph::build_attn_qsa(
 
     // the selection replaces the kq_mask: split it into the streams of the K view
     const int64_t n_stream = k->ne[3];
-    GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    // an I32 selection is a compact index list of n_sel slots, not an [n_kv, n_tokens] mask
+    if (sel->type == GGML_TYPE_I32) {
+        GGML_ASSERT(sel->ne[1] % n_stream == 0);
+    } else {
+        GGML_ASSERT(sel->ne[0] == k->ne[2] && sel->ne[1] % n_stream == 0);
+    }
     sel = ggml_reshape_4d(ctx0, sel, sel->ne[0], sel->ne[1]/n_stream, 1, n_stream);
     cb(sel, "kq_mask_qsa", il);
 
-    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il);
+    ggml_tensor * cur = build_attn_mha(q, k, v, nullptr, sel, nullptr, nullptr, nullptr, n_sel, kq_scale, il,
+            sel->type == GGML_TYPE_I32);
     cb(cur, "kqv_out", il);
 
     // the rotation is its own inverse, so undo it on the value side of the output

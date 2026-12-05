@@ -29,7 +29,7 @@ makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budge
 | MTP draft + depth | `nextn_predict_layers`, the draft KV/reserve/head bytes, the indexer per-row scan, the expert layer size | device total and free, the expert layer size | 5 at ≤ 8K, 3 above; off when the cost model says the draft displaces more than `~3.5×(1-indexer_share)` expert layers or its KV leaves device-local memory; off with an indexer model when the target is ≥64× the draft window (measured 1M: 19.3 without MTP vs 10.9 with) |
 | draft context ubatch | `n_max` and the number of sequences | — | 8 (or the next power of two above `(n_max+1)×streams`) above 8K; the target ubatch below |
 | draft head copy | output tensor size and type | device memory left by the placement (runtime guard) | — |
-| batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above; an indexer model above 256K caps the ubatch so the `[n_ctx, n_ubatch]` QSA mask stays under 1/16 of the device |
+| batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above; an indexer model above 256K sizes the sparse-selection reserve (pool cap) with the ubatch so it stays under 1/16 of the device (2048 at 1M) |
 | explicit `-ngl` | file size vs device | device total | `-ngl` ≥ all layers on a model larger than the device is handed back to the fit (see below); `-ncmoe`/`-ot` still win |
 | load mode | file size | device size, host RAM | — |
 | expert placement (`--fit` budget) | expert layer sizes | device free memory | KV + compute + draft state |
@@ -55,17 +55,24 @@ warning. Measured after the change: Qwen3.6 256K **29.2 t/s**, Qwen4 256K **17.4
 same command. A smaller explicit `-ngl` is still honoured, and `-ncmoe`/`-ot` disable auto-tune
 altogether, so the hand-tuned configurations in the plan are unaffected.
 
-**Indexer models at 1M.** Two decisions were wrong for Qwen4 with only `-m` and `-c 1000000`:
+**Indexer models at 1M.** Three decisions mattered for Qwen4 with only `-m` and `-c 1000000`:
 
-- the QSA selection mask is a dense `[n_ctx, n_ubatch]` f16 tensor per indexer layer. With the
-  2048 ubatch that is 4 GiB, the fit cannot leave room for weights, and it placed **0/42 layers**
-  on the GPU (whole model on CPU: 6.8 t/s). Above 256K the ubatch is now halved until
-  `n_ctx × n_ubatch × 2 ≤ device/16` (256 at 1M). Measured Qwen4 1M: 6.8 → 19.5 t/s.
+- the QSA selection used to be a dense `[n_ctx, n_ubatch]` f16 mask per indexer layer: with the
+  2048 ubatch that is 4 GiB and the fit placed **0/42 layers** on the GPU (whole model on CPU:
+  6.8 t/s). The selection is now a **compact I32 index list** `[n_sel, n_ubatch]` built from the
+  top-k picks (sorted by pool, so the K/V gather is sequential; see the plan's R24), read by the
+  Vulkan flash attention directly. What remains O(n_pool x n_ubatch) is the indexer score; its
+  reserve is bounded by `LLAMA_QSA_RESERVE_POOL_CAP` (16384 pools = 64K tokens), and the ubatch
+  rule now sizes `(pool_cap*6 + top_k*4)*ubatch` against 1/16 of the device, so 1M keeps the
+  **2048 ubatch**. Measured Qwen4 1M/10k prompt: PP **204 -> 420 t/s**, PPL bit-identical.
 - the windowed draft (window 8192, target 1M) sees <1% of the context, while every verify row
   pays the target's QSA scan. Measured with the same ubatch: **19.3 TG without MTP vs 10.9 with**
-  (the draft steps also grow from ~5 to 16–22 ms at 1M). The cost model now marks an indexer
-  model verify-limited when the target is ≥64× the draft window, even if the KV is host-visible.
-  `--spec-type draft-mtp` still forces it.
+  (the draft steps also grow from ~5 to 16-22 ms at 1M). The cost model now marks an indexer
+  model verify-limited when the target is >=64x the draft window, even if the KV is host-visible.
+  `--spec-type draft-mtp` still forces it, and a forced MTP now gets the window/ubatch defaults
+  and its fit reservation (it used to allocate a full-context draft KV and fail with
+  `ErrorOutOfDeviceMemory`). Measured Qwen3.6 1M forced MTP: TG 17.6, still below the no-MTP
+  path on the same content (18.1) because the verify rows read the host-visible KV.
 
 At 256K the ubatch stays 2048 and the existing verify cap keeps MTP off; at 128K and below MTP
 stays on (Qwen4 32K measured 25.8 t/s, Qwen4 256K 16.3 t/s unchanged).
@@ -230,9 +237,12 @@ head.
 **Batch sizes.** ≤ 8K: 512/512, which keeps the verify compute buffer small. Above: 2048/2048,
 which amortizes the expert uploads over the prompt (~2x PP on long prompts, R7/R9).
 
-**Pinned loading.** When the model does not fit the device and the host has 25% more RAM than the
-file, `load_mode` is set to `none`: mmap'd host expert pages are not pinned and cost ~2x on
-upload and ~1.5x on decode (baseline.md, benchmark 2).
+**Pinned loading.** When the model does not fit the device and the host has room for the **host
+share** of the weights (file size minus the device capacity) plus 6 GiB for the host-visible KV,
+the compute buffers and the OS, `load_mode` is set to `none`: mmap'd host expert pages are not
+pinned and cost ~2x on upload and ~1.5x on decode (baseline.md, benchmark 2). The host-share
+test replaced a whole-file test that could never pass at 1M (Qwen4: 30.8 GiB + 25% + 2 GiB >
+39.2 GiB), which silently kept mmap and capped prefill at ~2 GB/s: Qwen3.6 1M/10k **PP 88 -> 685**.
 
 **Placement.** `--fit` searches the layer placement with a memory measurement per candidate. With
 `--auto-tune` it uses a 192 MiB margin instead of the 1 GiB default, and it no longer places a

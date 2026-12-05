@@ -5439,7 +5439,10 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
     }
 
     if (mask) {
-        GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        // an I32 mask is a precomputed sparse index list, see ggml_flash_attn_ext_set_index_mask
+        if (mask->type != GGML_TYPE_I32) {
+            GGML_ASSERT(mask->type == GGML_TYPE_F16);
+        }
         GGML_ASSERT(ggml_is_contiguous(mask));
         //GGML_ASSERT(ggml_can_repeat_rows(mask, qk));
 
@@ -5457,6 +5460,10 @@ static struct ggml_tensor * ggml_flash_attn_ext_impl(
 
     float params[] = { scale, max_bias, logit_softcap };
     ggml_set_op_params(result, params, sizeof(params));
+    // op_params[3] prec, [4] n_kv_max, [5] index mask: start from a known state
+    ggml_set_op_params_i32(result, 3, 0);
+    ggml_set_op_params_i32(result, 4, 0);
+    ggml_set_op_params_i32(result, 5, 0);
 
     result->op     = GGML_OP_FLASH_ATTN_EXT;
     result->src[0] = q;
@@ -5510,6 +5517,15 @@ void ggml_flash_attn_ext_set_n_kv_max(
     GGML_ASSERT(n_kv_max >= 0);
 
     ggml_set_op_params_i32(a, 4, n_kv_max);
+}
+
+void ggml_flash_attn_ext_set_index_mask(
+        struct ggml_tensor * a,
+        bool                 index) {
+    GGML_ASSERT(a->op == GGML_OP_FLASH_ATTN_EXT);
+    GGML_ASSERT(!index || (a->src[3] && a->src[3]->type == GGML_TYPE_I32));
+
+    ggml_set_op_params_i32(a, 5, index ? 1 : 0);
 }
 
 void ggml_flash_attn_ext_add_sinks(
