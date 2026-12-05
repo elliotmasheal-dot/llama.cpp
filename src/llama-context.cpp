@@ -3497,7 +3497,13 @@ void llama_context::init_moe_router_shadows() {
         }
 
         // any weight of this layer that lives on a device tells us where the MoE gate runs
+        // (hc architectures carry their norms in hc_attn_norm/hc_ffn_norm - Qwen4 ships only
+        // those, and without the fallback its router shadows were never created, pinning the
+        // whole PP router path on the CPU: measured Qwen4 1M PP 493 vs 659 with the router off)
         const ggml_tensor * ref = layer.attn_norm != nullptr ? layer.attn_norm : layer.ffn_norm;
+        if (ref == nullptr) {
+            ref = layer.hc_attn_norm != nullptr ? layer.hc_attn_norm : layer.hc_ffn_norm;
+        }
         if (ref == nullptr || ref->buffer == nullptr || ggml_backend_buffer_is_host(ref->buffer)) {
             continue;
         }
