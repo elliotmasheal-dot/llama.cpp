@@ -140,6 +140,15 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
                     info.output_type  = gguf_get_tensor_type(gguf_ctx, i);
                     const int64_t * ne = gguf_get_tensor_ne(gguf_ctx, i);
                     info.output_elems = (uint64_t) ne[0] * (uint64_t) ne[1];
+                } else if (sname == "token_embd.weight") {
+                    // tied output: the model has no output.weight, the draft head copy
+                    // dequantizes and re-quantizes tok_embd instead (Qwen4 ships this way;
+                    // measured Qwen4 draft steps 4-9 ms without a copy vs 1.3-1.5 with)
+                    if (info.output_elems == 0) {
+                        info.output_type  = gguf_get_tensor_type(gguf_ctx, i);
+                        const int64_t * ne = gguf_get_tensor_ne(gguf_ctx, i);
+                        info.output_elems = (uint64_t) ne[0] * (uint64_t) ne[1];
+                    }
                 }
                 continue;
             }
@@ -646,7 +655,12 @@ void common_autotune_apply(common_params & params, llama_example ex) {
                             out == GGML_TYPE_Q4_0 || out == GGML_TYPE_F16  || out == GGML_TYPE_BF16;
         ggml_type head_quant = params.speculative.draft.head_quant;
         if (env_head == nullptr && out_ok && head_quant == GGML_TYPE_COUNT) {
-            head_quant = GGML_TYPE_Q4_0;
+            // match the copy to the source precision: a q4_0 copy of a q8_0 head measured
+            // +7% TG with unchanged acceptance (R17), while a q4_0 copy of Qwen4's q6_K head
+            // dropped the draft's own acceptance (0.688 -> 0.614, R6's "pay twice" trap) and
+            // cost more than it saved. A q5_1 copy of the q6_K head proposed the exact same
+            // draft tokens (identical acceptance counts) and saved ~0.5 ms per draft call.
+            head_quant = out == GGML_TYPE_Q8_0 ? GGML_TYPE_Q4_0 : GGML_TYPE_Q5_1;
         }
         const uint64_t head_bytes = head_quant != GGML_TYPE_COUNT
             ? common_autotune_draft_head_bytes(info, head_quant)

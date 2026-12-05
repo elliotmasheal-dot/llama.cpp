@@ -235,9 +235,18 @@ measured relative TG near the long-context operating point on the reference mach
 minimum gain that justifies a second context. A machine with more device memory or a larger host
 shifts the thresholds automatically through `dev_total`, `host` and the per-token KV sizes.
 
-**Draft head copy.** A draft-only `q4_0` copy of the output head makes a draft step 1.9x cheaper.
+**Draft head copy.** A draft-only low-precision copy of the output head makes a draft step cheaper.
 The copy is built automatically when the output head is q8/q6/q5/q4/f16 and the runtime's own
-guard leaves room for it (`total - used >= max(compute, 768 MiB) + copy`, R17). Its memory is now
+guard leaves room for it (`total - used >= max(compute, 768 MiB) + copy`, R17). The copy type is
+matched to the source precision: `q4_0` for a `q8_0` head (measured +7% TG with unchanged
+acceptance, R17), `q5_1` for the other K-quants — a `q4_0` copy of Qwen4's `q6_K` head dropped the
+draft's own acceptance (0.688 -> 0.614, the R6 "pay twice" trap) and cost more than it saved,
+while the `q5_1` copy proposed the exact same draft tokens (identical acceptance counts) and
+saves ~0.5 ms per draft call (measured Qwen4 32K: 26.9 vs 26.6 TG, same content and draft counts).
+A tied output (`token_embd.weight`, no literal `output.weight` — Qwen4 ships this way) is now
+recognized, so its head copy exists at all; the draft step was 4-9 ms without one. The target
+still verifies every token with the exact head, so the output distribution is unchanged. Its
+memory is now
 reserved through the fit (`fit_extra_mem`, like the projector): without the reservation the fit
 fills the device to its 192 MiB margin and the copy overflows it into WDDM paging — measured at
 4096 with an identical layer placement, that cost 20–25% TG (147 → 182 ms/round) on every content.

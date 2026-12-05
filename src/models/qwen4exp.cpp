@@ -666,7 +666,10 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
     cb(cur, "result_norm", -1);
     res->t_embd = cur;
 
-    cur = build_lora_mm(model.output, cur, model.output_s);
+    // this graph only runs in the MTP draft context: prefer the lower-precision draft head when one
+    // was built (see llama_model::load_draft_head) - the target still verifies against the exact head
+    ggml_tensor * head_w = model.output_dft ? model.output_dft : model.output;
+    cur = build_lora_mm(head_w, cur, model.output_s);
     cb(cur, "result_output", -1);
     res->t_logits = cur;
 }
