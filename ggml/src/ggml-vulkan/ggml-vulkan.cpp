@@ -1258,6 +1258,13 @@ static vk_fa_tuning_params get_fa_tuning_params_scalar(const vk_device& device, 
 
     result.d_split = std::min(std::min(result.subgroup_size, 8u), D_lsb / 4);
 
+    // Staging stays NVIDIA-only: a paired A/B on AMD RDNA2 (Qwen4 1M prefill, 2026-12-06) showed
+    // the LDS-staged layout is neutral-to-slightly-negative (enwik8 PP 634.1 vs 656.9, code 675.2
+    // vs 678.7; TG -0..-4%), because the quantized-KV hot path here is the MMQ scalar variant
+    // (integer dot) whose K side already stages whole blocks, so the barrier + LDS round trip
+    // buys nothing. The whole-block staging shaders (FA_DEQUANT_BLOCK_*) are validated and
+    // available via GGML_VK_FA_STAGE=1. hsk>=256 staged pipelines fail driver compilation, so
+    // the 256 cap is load-bearing (not just a perf choice).
     result.shmem_staging = (device->vendor_id == VK_VENDOR_ID_NVIDIA && hsk < 256 && hsv < 256) ? 1 : 0;
 
     if (!reduce_block_rows && result.block_rows > 1 && !ggml_vk_flash_attn_scalar_shmem_support(device, result, hsk, hsv, f32acc, k_type, v_type)) {

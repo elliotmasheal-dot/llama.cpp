@@ -33,6 +33,17 @@ const uint32_t cols_per_iter = WorkGroupSize / D_split / row_split;
 const uint32_t cols_per_thread = Bc / cols_per_iter;
 const uint32_t num_subgroups = SubGroupSize == 0 ? 0 : WorkGroupSize / SubGroupSize;
 
+// Whole-block staging is available for the nibble quants (q4_0/q4_1/q5_0/q5_1/iq4_nl):
+// one thread stages an entire 32-value block into the tile instead of 8 dequantize4()
+// slices (8x fewer scale reads, coalesced block loads). Spec-constant comparisons
+// fold away per pipeline; F16/F32/BF16/Q8_0 keep the per-4 path.
+const bool FA_BLOCK_STAGING_K = (FaTypeK == GGML_TYPE_Q4_0)   || (FaTypeK == GGML_TYPE_Q4_1) ||
+                                (FaTypeK == GGML_TYPE_Q5_0)   || (FaTypeK == GGML_TYPE_Q5_1) ||
+                                (FaTypeK == GGML_TYPE_IQ4_NL);
+const bool FA_BLOCK_STAGING_V = (FaTypeV == GGML_TYPE_Q4_0)   || (FaTypeV == GGML_TYPE_Q4_1) ||
+                                (FaTypeV == GGML_TYPE_Q5_0)   || (FaTypeV == GGML_TYPE_Q5_1) ||
+                                (FaTypeV == GGML_TYPE_IQ4_NL);
+
 
 layout (binding = 0) readonly buffer Q {float data_q[];};
 layout (binding = 0) readonly buffer QV4 {vec4 data_qv4[];};
@@ -252,6 +263,33 @@ void main() {
         if (SHMEM_STAGING != 0) {
             barrier();
 #ifndef MMQ
+            if (FA_BLOCK_STAGING_K) {
+                // Whole-block staging: one thread reads an entire 32-value quant block
+                // (18-24 bytes) and writes all 8 vec4 slots of the tile column. The
+                // sparse gather's sequential columns make the block read coalesced.
+                [[unroll]] for (uint32_t idx = 0; idx < Bc * HSK / 32; idx += gl_WorkGroupSize.x) {
+                    uint32_t b = (idx + tid) % (HSK / 32);
+                    uint32_t c = (idx + tid) / (HSK / 32);
+                    if (idx + gl_WorkGroupSize.x <= Bc * HSK / 32 || c < Bc) {
+                        uint32_t kcol;
+                        if (fa_kv_index(j * Bc + c, kcol)) {
+                            const uint32_t ib = k_offset + kcol * k_stride + b;
+                            switch (FaTypeK) {
+                                case GGML_TYPE_Q4_0:   FA_DEQUANT_BLOCK_Q4_0 (k_packed_q4_0,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_Q4_1:   FA_DEQUANT_BLOCK_Q4_1 (k_packed_q4_1,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_Q5_0:   FA_DEQUANT_BLOCK_Q5_0 (k_packed_q5_0,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_Q5_1:   FA_DEQUANT_BLOCK_Q5_1 (k_packed_q5_1,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_IQ4_NL: FA_DEQUANT_BLOCK_IQ4_NL(k_packed_iq4_nl, ib, kvsh, c * kvsh_stride + b * 8); break;
+                                default: break;
+                            }
+                        } else {
+                            [[unroll]] for (uint32_t w = 0; w < 8; ++w) {
+                                kvsh[c * kvsh_stride + b * 8 + w] = FLOAT_TYPEV4(0);
+                            }
+                        }
+                    }
+                }
+            } else {
             [[unroll]] for (uint32_t idx = 0; idx < Bc * HSK / 4; idx += gl_WorkGroupSize.x) {
                 uint32_t d = (idx + tid) % (HSK / 4);
                 uint32_t c = (idx + tid) / (HSK / 4);
@@ -272,6 +310,7 @@ void main() {
                     kvsh[c * kvsh_stride + d] = K_Tf;
                 }
             }
+            } // FA_BLOCK_STAGING_K
 #else // MMQ
             const uint ints_per_block = 8u / fa_quant_r_mmq(FaTypeK);
             const uint quant_iters = Bc * HSK / 32 * ints_per_block;
@@ -503,6 +542,30 @@ void main() {
 
         if (SHMEM_STAGING != 0) {
             barrier();
+            if (FA_BLOCK_STAGING_V) {
+                [[unroll]] for (uint32_t idx = 0; idx < Bc * HSV / 32; idx += gl_WorkGroupSize.x) {
+                    uint32_t b = (idx + tid) % (HSV / 32);
+                    uint32_t c = (idx + tid) / (HSV / 32);
+                    if (idx + gl_WorkGroupSize.x <= Bc * HSV / 32 || c < Bc) {
+                        uint32_t vcol;
+                        if (fa_kv_index(j * Bc + c, vcol)) {
+                            const uint32_t ib = v_offset + vcol * v_stride + b;
+                            switch (FaTypeV) {
+                                case GGML_TYPE_Q4_0:   FA_DEQUANT_BLOCK_Q4_0 (v_packed_q4_0,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_Q4_1:   FA_DEQUANT_BLOCK_Q4_1 (v_packed_q4_1,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_Q5_0:   FA_DEQUANT_BLOCK_Q5_0 (v_packed_q5_0,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_Q5_1:   FA_DEQUANT_BLOCK_Q5_1 (v_packed_q5_1,   ib, kvsh, c * kvsh_stride + b * 8); break;
+                                case GGML_TYPE_IQ4_NL: FA_DEQUANT_BLOCK_IQ4_NL(v_packed_iq4_nl, ib, kvsh, c * kvsh_stride + b * 8); break;
+                                default: break;
+                            }
+                        } else {
+                            [[unroll]] for (uint32_t w = 0; w < 8; ++w) {
+                                kvsh[c * kvsh_stride + b * 8 + w] = FLOAT_TYPEV4(0);
+                            }
+                        }
+                    }
+                }
+            } else {
             [[unroll]] for (uint32_t idx = 0; idx < Bc * HSV / 4; idx += gl_WorkGroupSize.x) {
                 uint32_t d = (idx + tid) % (HSV / 4);
                 uint32_t c = (idx + tid) / (HSV / 4);
@@ -523,6 +586,7 @@ void main() {
                     kvsh[c * kvsh_stride + d] = V_Tf;
                 }
             }
+            } // FA_BLOCK_STAGING_V
             barrier();
         }
 

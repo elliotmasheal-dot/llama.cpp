@@ -549,3 +549,10 @@ R16 已把"每层握手"里的重复提交/synchronize 压掉 4%（256K）：256
 - **改进规格**：q4_0/q4_1/q5_0/q5_1/iq4_nl 家族新增"整块 staging"路径——一线程读整个块（4-5 个 u32 合并读）、一次性反量化 32 值写 shmem（f16vec4×8），dequant 调用数 8×↓、load 数 4×↓、scale 读 1×。其余 FA 类型（F16/BF16/F32/Q8_0）保持原路径。sparse 的顺序 gather（索引表按 pool 排序）使整块读天然合并。
 - **改点**：`flash_attn.comp` 的 K staging（:255-294）与 V staging（:506-525）加 `FA_DEQUANT_BLOCK_*` 分支；`flash_attn_dequant.glsl` 加整块宏。验证门：`test-backend-ops`（FA 全类型位精确）+ PPL 逐位 + 1M PP A/B（目标 299→~180 ms/pass，Qwen4 1M PP 664.9 → ~690-700）。
 - **风险**：shmem 布局与所有 FA 管线共享——必须逐类型跑 test-backend-ops 全量。
+
+**R33（2026-12-06，FA 整块 staging 落地 + 实测否决默认启用——R32 前提在本机管线证伪）**：
+① **实施**：`flash_attn_dequant.glsl` 新增 `FA_DEQUANT_BLOCK_Q4_0/Q4_1/Q5_0/Q5_1/IQ4_NL` 整块宏——一线程读整个 32 值块（8×u16 + scale 一次），逐 slot 复现 per-4 的索引数学（u16 对 `2*(w&3)`、shift `(w&4)?4:0`，位级等价）写 8×vec4；`flash_attn.comp` 的 K/V staging 循环加 `FA_BLOCK_STAGING_K/V` 分支（q4_0/q4_1/q5_0/q5_1/iq4_nl 家族走整块，F16/F32/BF16/Q8_0 保持原路径）。test-backend-ops 新增 4 家族 + 2 混合对 FA 用例。
+② **正确性**：`FLASH_ATTN_EXT` 全类型 3/3 backends 通过——含强制 `GGML_VK_FA_STAGE=1` 下整块宏路径全量跑通（发现并绕过：hsk≥256 的 staged 管线驱动编译失败 ErrorUnknown——NVIDIA 规则的 256 上限是承重的，非纯性能选择）。
+③ **关键发现（R32 前提证伪）**：本机（RX 6700S，int dot）q4_0/q4_0 KV 走的是 **MMQ scalar 变体**（`ggml_vk_fa_scalar_uses_mmq`：integer_dot_product+Q4_*/Q5_*/Q8_0）——K 侧本就整块读（`get_k_qs_block8` 4×u32），R32 定位的"staging 循环逐 4 值反量化"在 stage=0 默认下根本不执行（staging 默认 NVIDIA-only）。真正的逐 4 值链只在 V 直接路径，且其结构（每线程 4 slot 跨 4 个块、d_split=8 协作）使整块读不减少 u16 load 总量，只会翻倍 nibble 解包 ALU。
+④ **配对 A/B**（Qwen4 1M，32k 字符 prompt，real_task_bench，stage=1 规则 vs stage=0 环境）：PP enwik8 **634.1 vs 656.9**、code **675.2 vs 678.7**；TG 15.95/16.18 vs 16.61/16.25——stage=1 中性偏负（-0.5~-3.5%），stage=0 臂复现 R27 基线（656-679 ≈ 664.9）证明对照有效。barrier+LDS 往返在本管线无收益。
+⑤ **结论**：R32 预期的 299→~180 ms/pass 不成立（瓶颈非 staging 反量化链）；默认恢复 NVIDIA-only，整块宏保留为已验证休眠代码（`GGML_VK_FA_STAGE=1` 可用）。FA 稀疏预填在 RDNA2 scalar/MMQ 路径的剩余方向 = 更大结构手术（d-split 线程模型重构、逐线程整块所有权），预期收益与风险不匹配，暂关闭。

@@ -144,3 +144,105 @@ FLOAT_TYPEV4 dequantize4(uint ib, uint iqs, uint a_offset, uint binding_idx) {
     }
     return FLOAT_TYPEV4(0);
 }
+
+// ---------------------------------------------------------------------------
+// Whole-block staging for the SHMEM_STAGING gather loops (flash_attn.comp):
+// one thread reads an entire 32-value block (18-24 bytes) and writes all 8
+// vec4 slots of the tile column, where the per-4 dequantize4() path makes 8
+// calls that each re-read the block scale (and overlapping qs words) and do
+// the slice index math again. The sparse gather's sequential columns make the
+// whole-block read coalesced.
+//
+// These reproduce dequantize4()'s per-4 index math exactly, so results are
+// bit-identical to the per-4 path. For element slot w (iqs == 4*w):
+//   u16 pair p = (iqs & 0xF) / 2 == 2 * (w & 3)
+//   shift    s = (iqs & 0x10) >> 2 == ((w & 4) != 0 ? 4 : 0)
+// so slots w and w+4 share one qs pair (>>0 / >>4) and each pair is read once
+// per block. Element w is written to SH[(IDX) + w].
+// ---------------------------------------------------------------------------
+
+#define FA_DEQUANT_BLOCK_Q4_0(BUF, IB, SH, IDX) {                                                 \
+    const FLOAT_TYPE _d = FLOAT_TYPE(BUF.data[IB].d);                                             \
+    [[unroll]] for (uint32_t _g = 0; _g < 4; ++_g) {                                              \
+        const uint _lo = uint(BUF.data[IB].qs[2 * _g + 0]);                                       \
+        const uint _hi = uint(BUF.data[IB].qs[2 * _g + 1]);                                       \
+        SH[(IDX) + _g] = _d * (FLOAT_TYPEV4(_lo & 0xF, (_lo >> 8) & 0xF,                          \
+                                       _hi & 0xF, (_hi >> 8) & 0xF) - FLOAT_TYPE(8.0f));          \
+        SH[(IDX) + _g + 4] = _d * (FLOAT_TYPEV4((_lo >> 4) & 0xF, (_lo >> 12) & 0xF,              \
+                                       (_hi >> 4) & 0xF, (_hi >> 12) & 0xF) - FLOAT_TYPE(8.0f));  \
+    }                                                                                             \
+}
+
+#define FA_DEQUANT_BLOCK_Q4_1(BUF, IB, SH, IDX) {                                                 \
+    const FLOAT_TYPE _d = FLOAT_TYPE(BUF.data[IB].d);                                             \
+    const FLOAT_TYPE _m = FLOAT_TYPE(BUF.data[IB].m);                                             \
+    [[unroll]] for (uint32_t _g = 0; _g < 4; ++_g) {                                              \
+        const uint _lo = uint(BUF.data[IB].qs[2 * _g + 0]);                                       \
+        const uint _hi = uint(BUF.data[IB].qs[2 * _g + 1]);                                       \
+        SH[(IDX) + _g] = _d * FLOAT_TYPEV4(_lo & 0xF, (_lo >> 8) & 0xF,                           \
+                                       _hi & 0xF, (_hi >> 8) & 0xF) + _m;                         \
+        SH[(IDX) + _g + 4] = _d * FLOAT_TYPEV4((_lo >> 4) & 0xF, (_lo >> 12) & 0xF,               \
+                                       (_hi >> 4) & 0xF, (_hi >> 12) & 0xF) + _m;                 \
+    }                                                                                             \
+}
+
+#define FA_DEQUANT_BLOCK_Q5_0(BUF, IB, SH, IDX) {                                                 \
+    const FLOAT_TYPE _d = FLOAT_TYPE(BUF.data[IB].d);                                             \
+    const uint _qh = uint(BUF.data[IB].qh[0]) | (uint(BUF.data[IB].qh[1]) << 16);                 \
+    [[unroll]] for (uint32_t _g = 0; _g < 4; ++_g) {                                              \
+        const uint _lo = uint(BUF.data[IB].qs[2 * _g + 0]);                                       \
+        const uint _hi = uint(BUF.data[IB].qs[2 * _g + 1]);                                       \
+        const uint _b = 4 * _g;                                                                   \
+        const uint _b2 = _b + 16;                                                                 \
+        const FLOAT_TYPEV4 _nib_lo = FLOAT_TYPEV4(_lo & 0xF, (_lo >> 8) & 0xF,                    \
+                                       _hi & 0xF, (_hi >> 8) & 0xF);                              \
+        const FLOAT_TYPEV4 _nib_hi = FLOAT_TYPEV4((_lo >> 4) & 0xF, (_lo >> 12) & 0xF,            \
+                                       (_hi >> 4) & 0xF, (_hi >> 12) & 0xF);                      \
+        const FLOAT_TYPEV4 _hb_lo = FLOAT_TYPEV4((_qh >> _b) & 1, (_qh >> (_b + 1)) & 1,           \
+                                       (_qh >> (_b + 2)) & 1, (_qh >> (_b + 3)) & 1)              \
+                                       * FLOAT_TYPE(16.0f);                                       \
+        const FLOAT_TYPEV4 _hb_hi = FLOAT_TYPEV4((_qh >> _b2) & 1, (_qh >> (_b2 + 1)) & 1,         \
+                                       (_qh >> (_b2 + 2)) & 1, (_qh >> (_b2 + 3)) & 1)             \
+                                       * FLOAT_TYPE(16.0f);                                       \
+        SH[(IDX) + _g] = _d * (_nib_lo + _hb_lo - FLOAT_TYPE(16.0f));                              \
+        SH[(IDX) + _g + 4] = _d * (_nib_hi + _hb_hi - FLOAT_TYPE(16.0f));                          \
+    }                                                                                             \
+}
+
+#define FA_DEQUANT_BLOCK_Q5_1(BUF, IB, SH, IDX) {                                                 \
+    const FLOAT_TYPE _d = FLOAT_TYPE(BUF.data[IB].d);                                             \
+    const FLOAT_TYPE _m = FLOAT_TYPE(BUF.data[IB].m);                                             \
+    const uint _qh = BUF.data[IB].qh;                                                             \
+    [[unroll]] for (uint32_t _g = 0; _g < 4; ++_g) {                                              \
+        const uint _lo = uint(BUF.data[IB].qs[2 * _g + 0]);                                       \
+        const uint _hi = uint(BUF.data[IB].qs[2 * _g + 1]);                                       \
+        const uint _b = 4 * _g;                                                                   \
+        const uint _b2 = _b + 16;                                                                 \
+        const FLOAT_TYPEV4 _nib_lo = FLOAT_TYPEV4(_lo & 0xF, (_lo >> 8) & 0xF,                    \
+                                       _hi & 0xF, (_hi >> 8) & 0xF);                              \
+        const FLOAT_TYPEV4 _nib_hi = FLOAT_TYPEV4((_lo >> 4) & 0xF, (_lo >> 12) & 0xF,            \
+                                       (_hi >> 4) & 0xF, (_hi >> 12) & 0xF);                      \
+        const FLOAT_TYPEV4 _hb_lo = FLOAT_TYPEV4((_qh >> _b) & 1, (_qh >> (_b + 1)) & 1,           \
+                                       (_qh >> (_b + 2)) & 1, (_qh >> (_b + 3)) & 1)               \
+                                       * FLOAT_TYPE(16.0f);                                       \
+        const FLOAT_TYPEV4 _hb_hi = FLOAT_TYPEV4((_qh >> _b2) & 1, (_qh >> (_b2 + 1)) & 1,         \
+                                       (_qh >> (_b2 + 2)) & 1, (_qh >> (_b2 + 3)) & 1)             \
+                                       * FLOAT_TYPE(16.0f);                                       \
+        SH[(IDX) + _g] = _d * (_nib_lo + _hb_lo) + _m;                                            \
+        SH[(IDX) + _g + 4] = _d * (_nib_hi + _hb_hi) + _m;                                        \
+    }                                                                                             \
+}
+
+#define FA_DEQUANT_BLOCK_IQ4_NL(BUF, IB, SH, IDX) {                                               \
+    const FLOAT_TYPE _d = FLOAT_TYPE(BUF.data[IB].d);                                             \
+    [[unroll]] for (uint32_t _g = 0; _g < 4; ++_g) {                                              \
+        const uint _qsw = uint(BUF.data[IB].qs[2 * _g + 0])                                       \
+                        | (uint(BUF.data[IB].qs[2 * _g + 1]) << 16);                              \
+        const u8vec4 _q_lo = unpack8(_qsw & 0x0F0F0F0Fu);                                          \
+        const u8vec4 _q_hi = unpack8((_qsw >> 4) & 0x0F0F0F0Fu);                                   \
+        SH[(IDX) + _g] = _d * FLOAT_TYPEV4(kvalues_iq4nl[_q_lo.x], kvalues_iq4nl[_q_lo.y],         \
+                                           kvalues_iq4nl[_q_lo.z], kvalues_iq4nl[_q_lo.w]);       \
+        SH[(IDX) + _g + 4] = _d * FLOAT_TYPEV4(kvalues_iq4nl[_q_hi.x], kvalues_iq4nl[_q_hi.y],     \
+                                           kvalues_iq4nl[_q_hi.z], kvalues_iq4nl[_q_hi.w]);       \
+    }                                                                                             \
+}
