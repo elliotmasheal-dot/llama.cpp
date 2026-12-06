@@ -2,6 +2,7 @@
 
 #include "common.h"
 #include "ggml.h"
+#include "ggml-backend.h"
 #include "ggml-cpp.h"
 #include "llama.h"
 #include "log.h"
@@ -3598,6 +3599,30 @@ common_speculative_init_result::common_speculative_init_result(
         model_path = params.model.path;
 
         LOG_INF("%s: creating MTP draft context against the target model '%s'\n", __func__, model_path.c_str());
+
+        // forced MTP runs bypass the auto-tune fit model. When the target context has already
+        // claimed most of physical RAM (large weights + host KV at long context), the draft
+        // context's allocations fail and ggml_init takes the process down with GGML_ASSERT
+        // (ggml.c, ctx->mem_buffer != NULL). Catch that here: check the free host memory and
+        // turn MTP off with a warning instead of crashing. The draft KV is f16, one block,
+        // over the (possibly windowed) draft context; the reserve covers graph meta + verify
+        // buffers. Pinned-malloc failures logged earlier mean exactly this condition.
+        size_t ram_free = 0, ram_total = 0;
+        {
+            ggml_backend_dev_t cpu = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            if (cpu != nullptr) {
+                ggml_backend_dev_memory(cpu, &ram_free, &ram_total);
+            }
+        }
+        int64_t draft_kv_bytes = 2ll * llama_model_n_embd(model_tgt) * cparams.n_ctx *
+            ggml_type_size(GGML_TYPE_F16) * std::max(1u, cparams.n_seq_max);
+        int64_t draft_need = draft_kv_bytes + 2ll*1024*1024*1024;
+        if (ram_free > 0 && ram_free < (size_t) draft_need) {
+            LOG_WRN("%s: MTP disabled: not enough free host memory (%.1f GiB free, draft context needs ~%.1f GiB); "
+                    "reduce the target context or set an MTP draft window (LLAMA_SPEC_DRAFT_CTX_WINDOW)\n",
+                    __func__, ram_free/(1024.0*1024.0*1024.0), draft_need/(1024.0*1024.0*1024.0));
+            return;
+        }
 
         llama_context * ctx_dft = llama_init_from_model(model_tgt, cparams);
         if (ctx_dft == nullptr) {

@@ -1375,12 +1375,22 @@ private:
                 }
 
                 if (ctx_dft == nullptr) {
-                    SRV_ERR("%s", "failed to create MTP context\n");
-                    return false;
+                    // a standalone draft model that failed to load is a hard error; for
+                    // spec_mtp against the target model the draft context can be declined
+                    // (e.g. not enough free host memory after the target loaded - the init
+                    // logs the reason), which means MTP off, not a load failure
+                    if (has_draft) {
+                        SRV_ERR("%s", "failed to create MTP context\n");
+                        return false;
+                    }
+                    SRV_WRN("%s", "MTP draft context unavailable, speculative decoding disabled\n");
+                    spec_init.reset();
                 }
 
-                params_base.speculative.draft.ctx_tgt = ctx_tgt;
-                params_base.speculative.draft.ctx_dft = ctx_dft;
+                if (ctx_dft != nullptr) {
+                    params_base.speculative.draft.ctx_tgt = ctx_tgt;
+                    params_base.speculative.draft.ctx_dft = ctx_dft;
+                }
             }
 
             load_progress_callback(1.0f, &load_progress_spec);
