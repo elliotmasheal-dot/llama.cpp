@@ -38,6 +38,11 @@ struct common_autotune_model_info {
     int32_t n_expert_used = 0; // experts active per token
     uint32_t n_ctx_train = 0;
 
+    // inkling2: the relative-position bias is gathered into [n_head, n_kv, n_tokens] f32
+    // per full-attention layer, so the graph grows with the context and the ubatch
+    uint32_t n_head_max = 0;  // largest attention head count over the blocks
+    uint32_t n_relative = 0;  // relative bias length (0 = no such bias)
+
     uint64_t file_bytes = 0;
 
     uint64_t expert_bytes = 0; // all sparse expert tensors (trunk + MTP)

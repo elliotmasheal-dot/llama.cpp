@@ -75,6 +75,44 @@ static bool autotune_gguf_arr_u32_min_above_one(const struct gguf_context * ctx,
     return found;
 }
 
+// largest value in a per-block numeric metadata array (the attention head count; 0 if absent)
+static bool autotune_gguf_arr_u32_max(const struct gguf_context * ctx, const std::string & key, uint32_t & out) {
+    const int64_t id = gguf_find_key(ctx, key.c_str());
+    if (id < 0 || gguf_get_kv_type(ctx, id) != GGUF_TYPE_ARRAY) {
+        return false;
+    }
+
+    const enum gguf_type et = gguf_get_arr_type(ctx, id);
+    const int64_t n = gguf_get_arr_n(ctx, id);
+    const void * data = gguf_get_arr_data(ctx, id);
+
+    bool found = false;
+    uint32_t best = 0;
+    for (int64_t i = 0; i < n; ++i) {
+        uint32_t v = 0;
+        switch (et) {
+            case GGUF_TYPE_UINT8:  v = ((const uint8_t  *) data)[i]; break;
+            case GGUF_TYPE_INT8:   v = (uint32_t) ((const int8_t *) data)[i]; break;
+            case GGUF_TYPE_UINT16: v = ((const uint16_t *) data)[i]; break;
+            case GGUF_TYPE_INT16:  v = (uint32_t) ((const int16_t *) data)[i]; break;
+            case GGUF_TYPE_UINT32: v = ((const uint32_t *) data)[i]; break;
+            case GGUF_TYPE_INT32:  v = (uint32_t) ((const int32_t *) data)[i]; break;
+            case GGUF_TYPE_UINT64: v = ((const uint64_t *) data)[i]; break;
+            case GGUF_TYPE_INT64:  v = (uint32_t) ((const int64_t  *) data)[i]; break;
+            default: return false;
+        }
+        if (v > 0) {
+            best = found ? std::max(best, v) : v;
+            found = true;
+        }
+    }
+
+    if (found) {
+        out = best;
+    }
+    return found;
+}
+
 bool common_autotune_read_model_info(const std::vector<std::string> & paths, common_autotune_model_info & info) {
     info = common_autotune_model_info();
 
@@ -116,6 +154,16 @@ bool common_autotune_read_model_info(const std::vector<std::string> & paths, com
             }
             if (autotune_gguf_type_u32(gguf_ctx, a + ".context_length", v)) {
                 info.n_ctx_train = v;
+            }
+            // inkling2-style relative bias: its gathered [n_head, n_kv, n_tokens] f32 tensor is
+            // the only graph term that scales with the context and the ubatch at once
+            if (autotune_gguf_type_u32(gguf_ctx, a + ".attention.relative_length", v)) {
+                info.n_relative = v;
+            }
+            if (!autotune_gguf_type_u32(gguf_ctx, a + ".attention.head_count", v)) {
+                autotune_gguf_arr_u32_max(gguf_ctx, a + ".attention.head_count", info.n_head_max);
+            } else {
+                info.n_head_max = v;
             }
             if (autotune_gguf_type_u32(gguf_ctx, a + ".attention.indexer.key_length", v)) {
                 info.indexer_head_size = v;
@@ -829,6 +877,41 @@ void common_autotune_apply(common_params & params, llama_example ex) {
                 params.n_ubatch /= 2;
             }
             LOG_INF("%s: ubatch %u (QSA sparse mask reserve at ctx %u)\n", __func__, params.n_ubatch, n_ctx);
+        }
+
+        // inkling2: every full-attention layer gathers its relative bias into a
+        // [n_head, n_kv, n_tokens] f32 tensor, so the graph reserve grows with the context and the
+        // ubatch at the same time (n_kv is the number of cache cells). The graph keeps about two
+        // of them live: measured at 256K with ub 128, the gathered bias is 3.22 GiB and the
+        // Vulkan_Host compute reserve is 6.35 GiB. The default 2048 ubatch reserves 99 GiB there
+        // and the context fails to allocate, so size the ubatch against the host RAM left by the
+        // pinned weights and the KV cache. The cap does not bind at 4K/32K (384 MiB / 12.0 GiB).
+        if (info.n_relative > 0 && info.n_head_max > 0 && ctx_set) {
+            const uint64_t dev_share = std::min<uint64_t>(info.file_bytes, dev_total);
+            const uint64_t host_weights = info.file_bytes - dev_share;
+            const uint64_t kv_bytes = autotune_kv_bytes_split(
+                    info, params.cache_type_k, params.cache_type_v, n_ctx) * n_streams;
+            const uint64_t reserve = 2560ull * MiB;
+            const uint64_t budget = host_total > host_weights + kv_bytes + reserve
+                ? host_total - host_weights - kv_bytes - reserve : 0;
+
+            // two live bias tensors per graph pass: the next layer's is built while the current
+            // one is still read. n_kv is the total number of cells (all sequences share the pool).
+            const uint64_t per_tok = 2ull * info.n_head_max * (uint64_t) n_ctx * n_streams * sizeof(float);
+            const uint32_t ub_before = params.n_ubatch;
+            while (params.n_ubatch > 64 && per_tok * params.n_ubatch > budget) {
+                params.n_ubatch /= 2;
+            }
+            if (params.n_ubatch != ub_before) {
+                LOG_INF("%s: ubatch %u (relative-position bias %.0f MiB at ctx %u, host budget %.0f MiB)\n",
+                        __func__, params.n_ubatch, per_tok * params.n_ubatch / (double) MiB, n_ctx,
+                        budget / (double) MiB);
+                if (per_tok * params.n_ubatch > budget) {
+                    LOG_WRN("%s: the relative-position bias needs %.0f MiB at the floor ubatch %u but "
+                            "only %.0f MiB of host RAM is left; context creation may fail\n", __func__,
+                            per_tok * params.n_ubatch / (double) MiB, params.n_ubatch, budget / (double) MiB);
+                }
+            }
         }
     }
 

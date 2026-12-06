@@ -29,7 +29,7 @@ makes an 11.7 GiB host-visible cache and can exhaust the Vulkan allocation budge
 | MTP draft + depth | `nextn_predict_layers`, the draft KV/reserve/head bytes, the indexer per-row scan, the expert layer size | device total and free, the expert layer size | 5 at ≤ 8K, 3 above; off when the cost model says the draft displaces more than `~3.5×(1-indexer_share)` expert layers or its KV leaves device-local memory; off with an indexer model when the target is ≥64× the draft window (measured 1M: 19.3 without MTP vs 10.9 with) |
 | draft context ubatch | `n_max` and the number of sequences | — | 8 (or the next power of two above `(n_max+1)×streams`) above 8K; the target ubatch below |
 | draft head copy | output tensor size and type | device memory left by the placement (runtime guard) | — |
-| batch / ubatch | — | — | 512/512 at ≤ 8K, 2048/2048 above; an indexer model above 256K sizes the sparse-selection reserve (pool cap) with the ubatch so it stays under 1/16 of the device — and raises to 4096 when the KV cache is host-visible (1M: measured PP 436 -> 500, TG unchanged; see below) |
+| batch / ubatch | relative-bias length and head count (Inkling 2) | host RAM left by the pinned weights and the KV cache | 512/512 at ≤ 8K, 2048/2048 above; an indexer model above 256K sizes the sparse-selection reserve (pool cap) with the ubatch so it stays under 1/16 of the device — and raises to 4096 when the KV cache is host-visible (1M: measured PP 436 -> 500, TG unchanged; see below). A model with a gathered relative-position bias caps the ubatch so the bias stays inside the host budget (Inkling 2 at 256K: 2048 -> 256) |
 | explicit `-ngl` | file size vs device | device total | `-ngl` ≥ all layers on a model larger than the device is handed back to the fit (see below); `-ncmoe`/`-ot` still win |
 | load mode | file size | device size, host RAM | — |
 | expert placement (`--fit` budget) | expert layer sizes | device free memory | KV + compute + draft state |
@@ -87,6 +87,28 @@ The raise only applies when the KV has left device-local memory (KV bytes > devi
 the larger reserve would displace device-local expert layers, and TG is worth more than PP there.
 Validated at 512K the same way (A/B, same session): ub 4096 **PP 434.6 / TG 16.42** vs ub 2048
 PP 392.7 / TG 16.69 — PP +11%, TG within noise.
+
+**Gathered relative-position bias (Inkling 2).** `inkling2` / `inkling2_loop` has no RoPE: every
+full-attention layer gathers a learned bias from a `[relative_length, extent]` table into
+`[n_head, n_kv, n_tokens]` f32 before flash attention. `n_kv` is the number of cache cells, so the
+tensor scales with the context and the ubatch at once, and two are live during a graph pass. With
+the default 2048 ubatch at 256K the gathered bias is **48 GiB per tensor** and context creation
+fails (`failed to allocate buffer of size 51539607552`, the `Vulkan_Host` reserve at 99 GiB). The
+tuner now sizes the ubatch against the host RAM left by the pinned host weights and the KV cache:
+
+| context | ubatch | per-tensor bias | host compute reserve |
+|---:|---:|---:|---:|
+| 4K | 512 (unchanged) | 192 MiB | — |
+| 32K | 2048 (unchanged) | 6.0 GiB | — |
+| 256K before | 2048 | 48 GiB | 99 GiB -> allocation failure |
+| 256K after | **256** | 6.0 GiB | **12.7 GiB**, context created |
+
+The cap only binds where the 2048 ubatch no longer fits; 4K and 32K keep their measured PP
+configuration. At 256K the host budget is `host_total - host weights - KV - 2.5 GiB` and the two
+live tensors are priced as `2 * n_head * n_kv * n_ubatch * 4`; `n_head` and the relative length are
+read from the GGUF metadata, so no architecture name is matched. The run also emits
+`Failed to allocate pinned memory` for the 12.7 GiB compute buffer and falls back to unpinned host
+memory; the context still initializes and decodes.
 
 **KV cache (asymmetric K/V).** K and V are quantized separately. K feeds the attention scores
 and is the sensitive half; V is averaged by the softmax and tolerates `q4_0`. Measured on
